@@ -9,22 +9,22 @@ patchcore:
     chunk_memory: 32768
 postprocess:
   threshold:
-    global_quantile: 0.995
+    global_quantile: 0.990
     high_quantile: 0.999
-    min_score: 0.25
+    min_score: 0.15
   connected_components:
-    min_area_px: 16
-    min_width_px: 3
-    min_height_px: 3
+    min_area_px: 8
+    min_width_px: 2
+    min_height_px: 2
     max_area_ratio: 0.25
     max_aspect_ratio: 80.0
-    min_mean_score: 0.30
-    min_peak_score: 0.35
+    min_mean_score: 0.20
+    min_peak_score: 0.25
     border_exclusion_px: 4
-    roi_border_exclusion_px: 16
+    roi_border_exclusion_px: 24
     invalid_roi_overlap_max: 0.0
   proposal:
-    padding_px: 24
-    max_proposals_per_image: 12
+    padding_px: 48
+    max_proposals_per_image: 20
     nms_iou: 0.30
     keep_empty_record: true

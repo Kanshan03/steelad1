@@ -214,6 +214,9 @@ def draw_boxes(
     out_dir: Annotated[Path, typer.Option("--out-dir")],
     max_images: Annotated[int | None, typer.Option("--max-images")] = None,
     include_background: Annotated[bool, typer.Option("--include-background/--no-background")] = True,
+    expanded_bbox: Annotated[bool, typer.Option("--expanded-bbox/--raw-bbox")] = True,
+    clip_to_roi: Annotated[bool, typer.Option("--clip-to-roi/--no-clip-to-roi")] = True,
+    draw_roi: Annotated[bool, typer.Option("--draw-roi/--no-draw-roi")] = True,
 ) -> None:
     from steelad.eval.report import draw_manifest_boxes
 
@@ -222,6 +225,9 @@ def draw_boxes(
         out_dir,
         max_images=max_images,
         include_background=include_background,
+        use_expanded_bbox=expanded_bbox,
+        clip_to_roi=clip_to_roi,
+        draw_roi=draw_roi,
     )
     print(output)
 

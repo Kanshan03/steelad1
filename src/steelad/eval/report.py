@@ -406,16 +406,41 @@ def _draw_label(
     label: str,
     color: tuple[int, int, int],
     font: ImageFont.ImageFont,
+    bounds_xyxy: list[int] | tuple[int, int, int, int] | None = None,
 ) -> None:
     if not label:
         return
     x, y = xy
+    bx1, by1, bx2, by2 = bounds_xyxy if bounds_xyxy is not None else (0, 0, 10**9, 10**9)
     bbox = draw.textbbox((x, y), label, font=font)
     text_w = bbox[2] - bbox[0]
     text_h = bbox[3] - bbox[1]
-    label_y = max(0, y - text_h - 6)
+    x = min(max(x, bx1), max(bx1, bx2 - text_w - 8))
+    label_y = y - text_h - 6
+    if label_y < by1:
+        label_y = min(max(by1, y + 4), max(by1, by2 - text_h - 6))
     draw.rectangle([x, label_y, x + text_w + 8, label_y + text_h + 6], fill=color)
     draw.text((x + 4, label_y + 3), label, fill=(0, 0, 0), font=font)
+
+
+def _display_bbox(
+    row: dict,
+    image_wh: tuple[int, int],
+    use_expanded_bbox: bool,
+    clip_to_roi: bool,
+) -> list[int]:
+    bbox = [int(value) for value in row["bbox_xyxy"]]
+    clip_xyxy = row.get("valid_roi_xyxy") if clip_to_roi else None
+    if not use_expanded_bbox:
+        return bbox
+    from steelad.postprocess.crops import expand_bbox
+
+    return expand_bbox(
+        bbox,
+        int(row.get("padding") or 0),
+        image_wh,
+        clip_xyxy=clip_xyxy,
+    )
 
 
 def draw_manifest_boxes(
@@ -423,6 +448,9 @@ def draw_manifest_boxes(
     out_dir: str | Path,
     max_images: int | None = None,
     include_background: bool = True,
+    use_expanded_bbox: bool = True,
+    clip_to_roi: bool = True,
+    draw_roi: bool = True,
     background_keywords: tuple[str, ...] = ("背景",),
 ) -> dict:
     manifest = Path(manifest_path).resolve()
@@ -451,12 +479,17 @@ def draw_manifest_boxes(
         image = Image.open(path).convert("RGB")
         draw = ImageDraw.Draw(image)
         rows = sorted(rows, key=lambda row: (_score(row), _classifier_confidence(row)), reverse=True)
+        roi_xyxy = rows[0].get("valid_roi_xyxy") if rows else None
+        if draw_roi and isinstance(roi_xyxy, list) and len(roi_xyxy) == 4:
+            rx1, ry1, rx2, ry2 = [int(value) for value in roi_xyxy]
+            draw.line([(rx1, ry1), (rx1, ry2)], fill=(0, 255, 120), width=2)
+            draw.line([(rx2, ry1), (rx2, ry2)], fill=(0, 255, 120), width=2)
         for row in rows:
-            x1, y1, x2, y2 = [int(v) for v in row["bbox_xyxy"]]
+            x1, y1, x2, y2 = _display_bbox(row, image.size, use_expanded_bbox, clip_to_roi)
             color = _box_color(row, background_keywords)
             for offset in range(3):
                 draw.rectangle([x1 - offset, y1 - offset, x2 + offset, y2 + offset], outline=color)
-            _draw_label(draw, (x1, y1), _label_for_box(row), color, font)
+            _draw_label(draw, (x1, y1), _label_for_box(row), color, font, bounds_xyxy=roi_xyxy)
 
         out_path = out_dir / f"{path.stem}.png"
         image.save(out_path)
@@ -493,6 +526,9 @@ def draw_manifest_boxes(
         "index_csv": str(index_path),
         "images": written,
         "include_background": include_background,
+        "use_expanded_bbox": use_expanded_bbox,
+        "clip_to_roi": clip_to_roi,
+        "draw_roi": draw_roi,
     }
 
 

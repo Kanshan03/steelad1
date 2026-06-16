@@ -108,9 +108,16 @@ def _save_overlay(path: Path, gray: np.ndarray, amap: np.ndarray, proposals: lis
     img.save(path)
 
 
-def _save_proposal_mask(path: Path, amap: np.ndarray, bbox: list[int], padding: int, min_score: float) -> None:
+def _save_proposal_mask(
+    path: Path,
+    amap: np.ndarray,
+    bbox: list[int],
+    padding: int,
+    min_score: float,
+    clip_xyxy: list[int] | None = None,
+) -> None:
     h, w = amap.shape
-    expanded = expand_bbox(bbox, padding, (w, h))
+    expanded = expand_bbox(bbox, padding, (w, h), clip_xyxy=clip_xyxy)
     x1, y1, x2, y2 = expanded
     mask = (amap[y1:y2, x1:x2] >= min_score).astype(np.uint8) * 255
     save_gray(path, mask)
@@ -193,13 +200,14 @@ def infer_one_image(
     for i, proposal in enumerate(proposals):
         crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg"
         mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png"
-        save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding)
+        save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding, clip_xyxy=roi_xyxy)
         _save_proposal_mask(
             mask_path,
             amap,
             proposal.bbox_xyxy,
             padding,
             cfg.postprocess["threshold"].get("min_score", 0.4),
+            clip_xyxy=roi_xyxy,
         )
         rows.append(
             _proposal_row(image_path, image_id, roi_xyxy, proposal, i, crop_path, mask_path, heatmap_path, padding)
