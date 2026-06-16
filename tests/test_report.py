@@ -6,7 +6,12 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
-from steelad.eval.report import create_classifier_report, create_review_package, export_run_manifest
+from steelad.eval.report import (
+    create_classifier_report,
+    create_review_package,
+    draw_manifest_boxes,
+    export_run_manifest,
+)
 from steelad.utils.jsonl import write_jsonl
 
 
@@ -133,3 +138,15 @@ def test_create_classifier_report_groups_by_class():
         candidate_rows = list(csv.DictReader(f))
     assert candidate_rows[0]["copied_crop_path"]
     assert Path(candidate_rows[0]["copied_crop_path"]).exists()
+
+
+def test_draw_manifest_boxes_writes_boxed_overlay():
+    run_dir = _make_run()
+    result = draw_manifest_boxes(
+        run_dir / "classified_proposals.jsonl",
+        run_dir / "boxed_overlays",
+    )
+
+    assert result["images"] == 1
+    assert Path(result["index_csv"]).exists()
+    assert (run_dir / "boxed_overlays" / "image.png").exists()

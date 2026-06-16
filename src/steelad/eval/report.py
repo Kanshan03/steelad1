@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from steelad.utils.jsonl import read_jsonl
 from steelad.utils.metadata import file_sha256, utc_now_iso
@@ -302,6 +302,27 @@ def _review_summary(review_dir: Path) -> dict:
     }
 
 
+def _boxed_overlay_summary(run_dir: Path) -> dict:
+    full_dir = run_dir / "boxed_overlays"
+    no_bg_dir = run_dir / "boxed_overlays_no_background"
+    return {
+        "boxed_overlays": {
+            "dir": str(full_dir.resolve()) if full_dir.exists() else None,
+            "index_csv": str((full_dir / "boxed_overlay_index.csv").resolve())
+            if (full_dir / "boxed_overlay_index.csv").exists()
+            else None,
+            "images": len(list(full_dir.glob("*.png"))) if full_dir.exists() else 0,
+        },
+        "boxed_overlays_no_background": {
+            "dir": str(no_bg_dir.resolve()) if no_bg_dir.exists() else None,
+            "index_csv": str((no_bg_dir / "boxed_overlay_index.csv").resolve())
+            if (no_bg_dir / "boxed_overlay_index.csv").exists()
+            else None,
+            "images": len(list(no_bg_dir.glob("*.png"))) if no_bg_dir.exists() else 0,
+        },
+    }
+
+
 def export_run_manifest(
     run_dir: str | Path,
     output: str | Path | None = None,
@@ -325,6 +346,7 @@ def export_run_manifest(
             "classified_proposals": _manifest_report(run_dir / "classified_proposals.jsonl"),
         },
         "review": _review_summary(run_dir / "review"),
+        "boxed_overlays": _boxed_overlay_summary(run_dir),
         "files": files,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -344,6 +366,134 @@ def _classifier_confidence(row: dict) -> float:
 
 def _is_background_class(class_name: str, background_keywords: tuple[str, ...]) -> bool:
     return any(keyword and keyword in class_name for keyword in background_keywords)
+
+
+def _load_box_font(size: int = 16) -> ImageFont.ImageFont:
+    for path in (
+        Path("C:/Windows/Fonts/msyh.ttc"),
+        Path("C:/Windows/Fonts/simhei.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+    ):
+        if path.exists():
+            return ImageFont.truetype(str(path), size=size)
+    return ImageFont.load_default()
+
+
+def _label_for_box(row: dict) -> str:
+    class_name = row.get("classifier_class_name")
+    confidence = row.get("classifier_confidence")
+    if class_name:
+        try:
+            conf_text = f"{float(confidence):.2f}" if confidence is not None else ""
+        except (TypeError, ValueError):
+            conf_text = ""
+        return f"{class_name} {conf_text}".strip()
+    return f"{row.get('proposal_id') or ''} s={_score(row):.2f}".strip()
+
+
+def _box_color(row: dict, background_keywords: tuple[str, ...]) -> tuple[int, int, int]:
+    class_name = str(row.get("classifier_class_name") or "")
+    if _is_background_class(class_name, background_keywords):
+        return (0, 168, 255)
+    if class_name:
+        return (255, 204, 0)
+    return (255, 80, 80)
+
+
+def _draw_label(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    label: str,
+    color: tuple[int, int, int],
+    font: ImageFont.ImageFont,
+) -> None:
+    if not label:
+        return
+    x, y = xy
+    bbox = draw.textbbox((x, y), label, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    label_y = max(0, y - text_h - 6)
+    draw.rectangle([x, label_y, x + text_w + 8, label_y + text_h + 6], fill=color)
+    draw.text((x + 4, label_y + 3), label, fill=(0, 0, 0), font=font)
+
+
+def draw_manifest_boxes(
+    manifest_path: str | Path,
+    out_dir: str | Path,
+    max_images: int | None = None,
+    include_background: bool = True,
+    background_keywords: tuple[str, ...] = ("背景",),
+) -> dict:
+    manifest = Path(manifest_path).resolve()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for row in read_jsonl(manifest):
+        image_path = row.get("image_path")
+        if not image_path or row.get("empty") or not row.get("bbox_xyxy"):
+            continue
+        class_name = str(row.get("classifier_class_name") or "")
+        if not include_background and _is_background_class(class_name, background_keywords):
+            continue
+        grouped[str(image_path)].append(row)
+
+    font = _load_box_font()
+    index_rows: list[dict[str, Any]] = []
+    written = 0
+    for image_path, rows in sorted(grouped.items(), key=lambda item: Path(item[0]).name):
+        if max_images is not None and written >= max_images:
+            break
+        path = Path(image_path)
+        if not path.exists():
+            continue
+        image = Image.open(path).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        rows = sorted(rows, key=lambda row: (_score(row), _classifier_confidence(row)), reverse=True)
+        for row in rows:
+            x1, y1, x2, y2 = [int(v) for v in row["bbox_xyxy"]]
+            color = _box_color(row, background_keywords)
+            for offset in range(3):
+                draw.rectangle([x1 - offset, y1 - offset, x2 + offset, y2 + offset], outline=color)
+            _draw_label(draw, (x1, y1), _label_for_box(row), color, font)
+
+        out_path = out_dir / f"{path.stem}.png"
+        image.save(out_path)
+        written += 1
+        index_rows.append(
+            {
+                "image_id": path.stem,
+                "image_path": str(path.resolve()),
+                "boxed_overlay_path": str(out_path),
+                "proposal_count": len(rows),
+                "top_classes": _json_cell(
+                    [
+                        {
+                            "class_name": row.get("classifier_class_name"),
+                            "confidence": row.get("classifier_confidence"),
+                            "bbox_xyxy": row.get("bbox_xyxy"),
+                        }
+                        for row in rows[:5]
+                    ]
+                ),
+            }
+        )
+
+    index_path = out_dir / "boxed_overlay_index.csv"
+    with index_path.open("w", encoding="utf-8-sig", newline="") as f:
+        fieldnames = ["image_id", "image_path", "boxed_overlay_path", "proposal_count", "top_classes"]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(index_rows)
+
+    return {
+        "manifest": str(manifest),
+        "out_dir": str(out_dir),
+        "index_csv": str(index_path),
+        "images": written,
+        "include_background": include_background,
+    }
 
 
 def _copy_candidate_file(

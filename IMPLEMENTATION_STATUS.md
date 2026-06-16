@@ -11,6 +11,7 @@ Implemented against `steelad_unsupervised_patchcore_plan.md`:
 - `validate-manifest` checks bbox bounds, crop/mask/heatmap existence, and empty-record schema.
 - `review-run` writes top-score overlays, random empty/normal overlays, false-positive candidate overlays, and `review_sheet.csv`.
 - `classifier-report` writes classifier-oriented review outputs: `classifier_summary.csv`, `classifier_candidates.csv`, and per-class top crop/overlay folders.
+- `draw-boxes` writes full-size original-image PNGs with proposal boxes and classifier labels.
 - `export-run-manifest` writes a JSON run inventory with metadata, manifest summaries, review summary, file sizes, timestamps, and optional SHA-256 hashes.
 
 Verified commands:
@@ -59,6 +60,8 @@ Formal RTX 5070 run completed on 2026-06-16:
   - classifier candidates: `runs/formal_raw_unlabeled_infer/review/classifier_candidates.csv`
   - per-class top crops: `runs/formal_raw_unlabeled_infer/review/classifier_top_crops/`
   - classifier split: 1766 background proposals, 4735 non-background proposals
+  - boxed original overlays: `runs/formal_raw_unlabeled_infer/boxed_overlays/` with 2407 images
+  - boxed original overlays without background classes: `runs/formal_raw_unlabeled_infer/boxed_overlays_no_background/` with 2135 images
   - run manifest: `runs/formal_raw_unlabeled_infer/run_manifest.json`
 
 Current smoke evidence:
@@ -67,7 +70,7 @@ Current smoke evidence:
 - `runs/smoke_infer/classified_proposals.jsonl` contains classifier fields for non-empty proposals.
 - `artifacts/memory_bank/smoke_memory_bank.pt` contains `64 x 1536` vectors from 2 normal train images.
 - `runs/smoke_infer/run_metadata.json` records config hash, torch/torchvision/CUDA versions, GPU, checkpoint hash, memory bank hash, and memory source metadata.
-- `pytest -q` currently passes 28 tests.
+- `pytest -q` currently passes 29 tests.
 
 Known boundary:
 

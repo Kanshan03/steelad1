@@ -208,5 +208,23 @@ def classifier_report(
     print(output)
 
 
+@app.command("draw-boxes")
+def draw_boxes(
+    manifest: Annotated[Path, typer.Option("--manifest")],
+    out_dir: Annotated[Path, typer.Option("--out-dir")],
+    max_images: Annotated[int | None, typer.Option("--max-images")] = None,
+    include_background: Annotated[bool, typer.Option("--include-background/--no-background")] = True,
+) -> None:
+    from steelad.eval.report import draw_manifest_boxes
+
+    output = draw_manifest_boxes(
+        manifest,
+        out_dir,
+        max_images=max_images,
+        include_background=include_background,
+    )
+    print(output)
+
+
 if __name__ == "__main__":
     app()
