@@ -21,6 +21,7 @@ postprocess:
     min_mean_score: 0.45
     min_peak_score: 0.55
     border_exclusion_px: 4
+    roi_border_exclusion_px: 16
     invalid_roi_overlap_max: 0.05
   proposal:
     padding_px: 24

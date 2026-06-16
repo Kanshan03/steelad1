@@ -24,4 +24,5 @@ def patch_scores_to_anomaly_map(
 def robust_normalize_map(amap: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     lo = float(np.quantile(amap, 0.01))
     hi = float(np.quantile(amap, 0.999))
-    return np.clip((amap - lo) / max(hi - lo, eps), 0.0, 1.0).astype(np.float32)
+    # Keep values above the robust high percentile for proposal ranking.
+    return np.maximum((amap - lo) / max(hi - lo, eps), 0.0).astype(np.float32)

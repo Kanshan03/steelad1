@@ -78,6 +78,14 @@ def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> li
 
         bbox = [int(x), int(y), int(x + bw), int(y + bh)]
         rx1, ry1, rx2, ry2 = roi.as_xyxy()
+        roi_border = int(ccfg.get("roi_border_exclusion_px", 0))
+        if roi_border and (
+            bbox[0] < rx1 + roi_border
+            or bbox[2] > rx2 - roi_border
+            or bbox[1] < ry1 + roi_border
+            or bbox[3] > ry2 - roi_border
+        ):
+            continue
         ix1, iy1 = max(bbox[0], rx1), max(bbox[1], ry1)
         ix2, iy2 = min(bbox[2], rx2), min(bbox[3], ry2)
         inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)

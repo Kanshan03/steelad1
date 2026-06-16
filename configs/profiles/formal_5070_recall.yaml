@@ -1,0 +1,30 @@
+hardware:
+  num_workers: 4
+patchcore:
+  memory_bank:
+    coreset_ratio: 0.03
+    max_memory_vectors: 250000
+  knn:
+    chunk_query: 4096
+    chunk_memory: 32768
+postprocess:
+  threshold:
+    global_quantile: 0.995
+    high_quantile: 0.999
+    min_score: 0.25
+  connected_components:
+    min_area_px: 16
+    min_width_px: 3
+    min_height_px: 3
+    max_area_ratio: 0.25
+    max_aspect_ratio: 80.0
+    min_mean_score: 0.30
+    min_peak_score: 0.35
+    border_exclusion_px: 4
+    roi_border_exclusion_px: 16
+    invalid_roi_overlap_max: 0.0
+  proposal:
+    padding_px: 24
+    max_proposals_per_image: 12
+    nms_iou: 0.30
+    keep_empty_record: true

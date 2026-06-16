@@ -12,6 +12,15 @@ def test_detect_valid_roi_with_black_borders():
     assert roi.y1 == 0 and roi.y2 == 512
 
 
+def test_detect_valid_roi_rejects_dim_noisy_black_edge():
+    img = np.zeros((512, 2048), dtype=np.uint8)
+    img[:, 256:1802] = 80
+    img[:, 1802:1822] = 9
+    roi = detect_valid_roi(img, black_pixel_threshold=8, min_col_mean=20.0, margin_x=0)
+    assert abs(roi.x1 - 256) < 8
+    assert abs(roi.x2 - 1802) < 8
+
+
 def test_detect_valid_roi_falls_back_to_full_image():
     img = np.zeros((512, 2048), dtype=np.uint8)
     roi = detect_valid_roi(img)

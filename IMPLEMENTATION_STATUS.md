@@ -63,6 +63,23 @@ Formal RTX 5070 run completed on 2026-06-16:
   - boxed original overlays: `runs/formal_raw_unlabeled_infer/boxed_overlays/` with 2407 images
   - boxed original overlays without background classes: `runs/formal_raw_unlabeled_infer/boxed_overlays_no_background/` with 2135 images
   - run manifest: `runs/formal_raw_unlabeled_infer/run_manifest.json`
+- Recall-first v2 rerun after ROI/black-edge fix:
+  - run: `runs/formal_raw_unlabeled_infer_v2`
+  - profile: `configs/profiles/formal_5070_recall.yaml`
+  - stricter ROI excludes dim black edge columns with `min_col_mean=20.0`, `margin_x=0`, and `roi_border_exclusion_px=16`
+  - anomaly maps no longer clip high scores at 1.0, so proposal ranking has more separation
+  - images: 2415
+  - manifest rows: 18003
+  - non-empty proposals: 17947
+  - average proposals per image: `7.431469979296066`
+  - ROI outside proposals: 0
+  - ROI edge-band proposals within 16 px of valid ROI border: 0
+  - manifest validation: `valid=True`
+  - classifier output: `runs/formal_raw_unlabeled_infer_v2/classified_proposals.jsonl`
+  - classifier split: 971 background proposals, 16976 non-background proposals
+  - boxed original overlays: `runs/formal_raw_unlabeled_infer_v2/boxed_overlays/` with 2359 images
+  - boxed original overlays without background classes: `runs/formal_raw_unlabeled_infer_v2/boxed_overlays_no_background/` with 2345 images
+  - run manifest: `runs/formal_raw_unlabeled_infer_v2/run_manifest.json`
 
 Current smoke evidence:
 
@@ -76,4 +93,5 @@ Known boundary:
 
 - Smoke uses `configs/profiles/smoke.yaml`, random initialization, and one training step per stage to verify wiring. It is not a trained production model.
 - Formal RTX 5070 training has completed. Current thresholds intentionally favor recall over false-positive suppression, so production quality should be judged through classifier output and human review overlays.
+- Prefer `runs/formal_raw_unlabeled_infer_v2` over the first formal inference run; the first run used looser ROI borders and produced visible edge/black-background candidates.
 - The `train_5090` profile remains available for a larger training-machine run.
