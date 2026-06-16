@@ -1,0 +1,15 @@
+hardware:
+  num_workers: 4
+pretrain_cutpaste:
+  batch_size: 8
+  epochs: 40
+apc_train:
+  batch_size: 4
+  epochs: 80
+patchcore:
+  memory_bank:
+    coreset_ratio: 0.03
+    max_memory_vectors: 250000
+  knn:
+    chunk_query: 4096
+    chunk_memory: 32768
