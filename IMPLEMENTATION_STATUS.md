@@ -21,6 +21,41 @@ C:\Users\kans\.conda\envs\steelad-cu130\python.exe -m pytest -q
 powershell -ExecutionPolicy Bypass -File scripts/run_smoke.ps1
 ```
 
+Formal RTX 5070 run completed on 2026-06-16:
+
+- Data index: `runs/formal_data_index/summary.jsonl`
+  - normal train: 110
+  - normal val: 27
+  - raw unlabeled: 2415
+  - synthetic train: 4240
+  - synthetic val: 1060
+  - bad images: 0
+- CutPaste pretrain: 40 epochs, final loss `0.028032949070419748`
+  - checkpoint: `artifacts/checkpoints/backbone_cutpaste.pt`
+- APC train: 80 epochs, final `loss_total=0.02076522076572731`, `loss_cls=0.006992273613590272`, `loss_seg=0.0024781658035251024`, `loss_rec=0.0564739061529754`
+  - checkpoint: `artifacts/checkpoints/apc_feature_adapter.pt`
+- PatchCore memory bank:
+  - artifact: `artifacts/memory_bank/memory_bank.pt`
+  - shape: `5913 x 1536`
+  - source: `normal_train_only`
+  - normal train count: 110
+- Calibration:
+  - artifact: `artifacts/calibration/postprocess_calibration.json`
+  - selected grid: `global_quantile=0.999`, `min_area_px=96`, `min_peak_score=0.55`
+  - weak validation result: normal average proposals `2.75`, synthetic average proposals `2.54`, synthetic image hit rate `1.0`
+  - note: normal average proposal target `<= 1.0` was not met by this sweep, so threshold tuning should continue before production deployment.
+- Raw unlabeled inference:
+  - run: `runs/formal_raw_unlabeled_infer`
+  - images: 2415
+  - manifest rows: 6509
+  - non-empty proposals: 6501
+  - empty records: 8
+  - average proposals per image: `2.6919254658385094`
+  - manifest validation: `valid=True`
+  - classifier output: `runs/formal_raw_unlabeled_infer/classified_proposals.jsonl`
+  - review sheet: `runs/formal_raw_unlabeled_infer/review/review_sheet.csv`
+  - run manifest: `runs/formal_raw_unlabeled_infer/run_manifest.json`
+
 Current smoke evidence:
 
 - `runs/smoke_infer/proposals.jsonl` validates with `valid=True`.
@@ -32,4 +67,5 @@ Current smoke evidence:
 Known boundary:
 
 - Smoke uses `configs/profiles/smoke.yaml`, random initialization, and one training step per stage to verify wiring. It is not a trained production model.
-- Real quality still requires the full `train_5090` training run and threshold adjustment on validation data.
+- Formal RTX 5070 training has completed, but real production quality still needs human review of overlays and further threshold adjustment because weak calibration did not hit the normal proposal target.
+- The `train_5090` profile remains available for a larger training-machine run.
