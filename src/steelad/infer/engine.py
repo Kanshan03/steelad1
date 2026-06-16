@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image, ImageDraw
+
+from steelad.config import Config
+from steelad.data.image_io import gray_to_rgb, load_gray, save_gray
+from steelad.data.roi import ValidROI, detect_valid_roi
+from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
+from steelad.data.transforms import gray_to_tensor
+from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
+from steelad.models.feature_pool import make_patch_embeddings, patch_grid_shape
+from steelad.patchcore.anomaly_map import patch_scores_to_anomaly_map, robust_normalize_map
+from steelad.patchcore.knn import knn_l2_scores
+from steelad.patchcore.memory_bank import load_memory_bank
+from steelad.postprocess.crops import expand_bbox, save_proposal_crop
+from steelad.postprocess.proposals import Proposal, proposals_from_anomaly_map
+from steelad.utils.jsonl import write_jsonl
+from steelad.utils.metadata import file_sha256, write_run_metadata
+
+
+def _manifest_path(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    return str(path.resolve())
+
+
+def _memory_meta_for_json(meta: dict) -> dict:
+    return {key: value for key, value in meta.items() if key != "memory"}
+
+
+class PatchCoreInferEngine:
+    def __init__(self, cfg: Config, checkpoint: str | Path | None, memory: torch.Tensor):
+        self.cfg = cfg
+        self.device = torch.device(cfg.hardware.device if torch.cuda.is_available() else "cpu")
+        self.backbone = build_backbone_from_config(cfg)
+        load_backbone_checkpoint(self.backbone, checkpoint, device="cpu")
+        self.backbone.to(self.device).eval()
+        self.memory = memory.to(self.device).float()
+
+    @torch.inference_mode()
+    def infer_image_map(self, image_path: str | Path) -> tuple[np.ndarray, list[int]]:
+        gray = load_gray(image_path)
+        h, w = gray.shape
+        roi = detect_valid_roi(gray, **self.cfg.roi)
+
+        scale_maps: list[np.ndarray] = []
+        for scale in self.cfg.tiling["scales"]:
+            tile_wh = tuple(scale["tile_wh"])
+            tiles = generate_horizontal_tiles(
+                image_wh=(w, h),
+                roi=roi,
+                tile_wh=tile_wh,
+                stride_xy=tuple(scale["stride_xy"]),
+                scale_name=scale["name"],
+            )
+            tile_maps: list[np.ndarray] = []
+            for tile in tiles:
+                tile_gray = extract_tile(gray, tile, tile_wh, self.cfg.tiling.get("pad_mode", "reflect"))
+                x = gray_to_tensor(tile_gray).to(self.device)
+                feats = self.backbone(x)
+                embeddings = make_patch_embeddings(
+                    feats, normalize=self.cfg.model.get("normalize_embedding", True)
+                ).squeeze(0)
+                dist, _idx = knn_l2_scores(embeddings, self.memory, **self.cfg.patchcore["knn"])
+                patch_scores = dist[:, 0]
+                amap_tile = patch_scores_to_anomaly_map(
+                    patch_scores,
+                    grid_hw=patch_grid_shape(feats),
+                    out_hw=(tile_wh[1], tile_wh[0]),
+                    gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
+                )
+                tile_maps.append(amap_tile)
+            if tile_maps:
+                scale_maps.append(merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max")))
+
+        if not scale_maps:
+            fused = np.zeros((h, w), dtype=np.float32)
+        else:
+            fused = np.maximum.reduce(scale_maps)
+            fused = robust_normalize_map(fused)
+        fused[:, : roi.x1] = 0.0
+        fused[:, roi.x2 :] = 0.0
+        return fused, roi.as_xyxy()
+
+
+def _save_heatmap(path: Path, amap: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.clip(amap * 255.0, 0, 255).astype(np.uint8)
+    color = cv2.applyColorMap(arr, cv2.COLORMAP_JET)
+    cv2.imwrite(str(path), color)
+
+
+def _save_overlay(path: Path, gray: np.ndarray, amap: np.ndarray, proposals: list[Proposal]) -> None:
+    rgb = gray_to_rgb(gray)
+    heat = cv2.applyColorMap(np.clip(amap * 255.0, 0, 255).astype(np.uint8), cv2.COLORMAP_JET)
+    heat = cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)
+    overlay = np.clip(0.65 * rgb + 0.35 * heat, 0, 255).astype(np.uint8)
+    img = Image.fromarray(overlay, mode="RGB")
+    draw = ImageDraw.Draw(img)
+    for proposal in proposals:
+        draw.rectangle(proposal.bbox_xyxy, outline=(255, 255, 0), width=3)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path)
+
+
+def _save_proposal_mask(path: Path, amap: np.ndarray, bbox: list[int], padding: int, min_score: float) -> None:
+    h, w = amap.shape
+    expanded = expand_bbox(bbox, padding, (w, h))
+    x1, y1, x2, y2 = expanded
+    mask = (amap[y1:y2, x1:x2] >= min_score).astype(np.uint8) * 255
+    save_gray(path, mask)
+
+
+def _proposal_row(
+    image_path: Path,
+    image_id: str,
+    roi_xyxy: list[int],
+    proposal: Proposal | None,
+    proposal_index: int,
+    crop_path: Path | None,
+    mask_path: Path | None,
+    heatmap_path: Path,
+    padding: int,
+) -> dict:
+    if proposal is None:
+        return {
+            "image_path": _manifest_path(image_path),
+            "image_id": image_id,
+            "valid_roi_xyxy": roi_xyxy,
+            "proposal_id": None,
+            "bbox_xyxy": None,
+            "score": 0.0,
+            "score_peak": 0.0,
+            "score_mean": 0.0,
+            "crop_path": None,
+            "mask_path": None,
+            "heatmap_path": _manifest_path(heatmap_path),
+            "tile_scale": "fused",
+            "tile_origin_xy": None,
+            "padding": padding,
+            "empty": True,
+        }
+    return {
+        "image_path": _manifest_path(image_path),
+        "image_id": image_id,
+        "valid_roi_xyxy": roi_xyxy,
+        "proposal_id": f"{image_id}_p{proposal_index:02d}",
+        "bbox_xyxy": proposal.bbox_xyxy,
+        "score": float(proposal.score),
+        "score_peak": float(proposal.score_peak),
+        "score_mean": float(proposal.score_mean),
+        "crop_path": _manifest_path(crop_path),
+        "mask_path": _manifest_path(mask_path),
+        "heatmap_path": _manifest_path(heatmap_path),
+        "tile_scale": "fused",
+        "tile_origin_xy": None,
+        "padding": padding,
+        "empty": False,
+    }
+
+
+def infer_one_image(
+    cfg: Config,
+    engine: PatchCoreInferEngine,
+    image_path: str | Path,
+    out_dir: str | Path,
+) -> list[dict]:
+    image_path = Path(image_path).resolve()
+    out_dir = Path(out_dir).resolve()
+    gray = load_gray(image_path)
+    rgb = gray_to_rgb(gray)
+    amap, roi_xyxy = engine.infer_image_map(image_path)
+    roi = ValidROI(*roi_xyxy)
+    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
+
+    image_id = image_path.stem
+    padding = int(cfg.postprocess["proposal"].get("padding_px", 24))
+    heatmap_path = out_dir / "heatmaps" / f"{image_id}.png"
+    overlay_path = out_dir / "overlays" / f"{image_id}.png"
+    _save_heatmap(heatmap_path, amap)
+    _save_overlay(overlay_path, gray, amap, proposals)
+
+    rows: list[dict] = []
+    if not proposals:
+        rows.append(_proposal_row(image_path, image_id, roi_xyxy, None, 0, None, None, heatmap_path, padding))
+        return rows
+
+    for i, proposal in enumerate(proposals):
+        crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg"
+        mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png"
+        save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding)
+        _save_proposal_mask(
+            mask_path,
+            amap,
+            proposal.bbox_xyxy,
+            padding,
+            cfg.postprocess["threshold"].get("min_score", 0.4),
+        )
+        rows.append(
+            _proposal_row(image_path, image_id, roi_xyxy, proposal, i, crop_path, mask_path, heatmap_path, padding)
+        )
+    return rows
+
+
+def run_infer_folder(
+    cfg: Config,
+    checkpoint: str | Path | None,
+    memory_bank: str | Path | None,
+    input_dir: str | Path,
+    out_dir: str | Path,
+) -> Path:
+    if memory_bank is None:
+        raise ValueError("--memory-bank is required")
+    memory, meta = load_memory_bank(memory_bank)
+    engine = PatchCoreInferEngine(cfg, checkpoint=checkpoint, memory=memory)
+    input_dir = Path(input_dir).resolve()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = sorted(input_dir.glob(cfg.data.image_glob))
+    rows: list[dict] = []
+    for path in paths:
+        rows.extend(infer_one_image(cfg, engine, path, out_dir))
+    manifest_path = out_dir / "proposals.jsonl"
+    write_jsonl(manifest_path, rows)
+    write_run_metadata(
+        out_dir / "run_metadata.json",
+        cfg,
+        extra={
+            "stage": "infer_folder",
+            "input_dir": str(input_dir),
+            "out_dir": str(out_dir),
+            "checkpoint": str(Path(checkpoint).resolve()) if checkpoint else None,
+            "checkpoint_hash": file_sha256(checkpoint) if checkpoint else None,
+            "memory_bank": str(Path(memory_bank).resolve()) if memory_bank else None,
+            "memory_bank_hash": file_sha256(memory_bank) if memory_bank else None,
+            "memory_vectors": int(memory.shape[0]),
+            "memory_embedding_dim": int(memory.shape[1]),
+            "memory_metadata": _memory_meta_for_json(meta),
+            "image_count": len(paths),
+            "proposal_rows": len(rows),
+        },
+    )
+    (out_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (out_dir / "logs" / "infer.log").write_text(
+        f"images={len(paths)}\nproposal_rows={len(rows)}\nmanifest={manifest_path.resolve()}\n",
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+def run_infer_image(
+    cfg: Config,
+    checkpoint: str | Path | None,
+    memory_bank: str | Path | None,
+    image: str | Path,
+    out_dir: str | Path,
+) -> Path:
+    if memory_bank is None:
+        raise ValueError("--memory-bank is required")
+    memory, meta = load_memory_bank(memory_bank)
+    engine = PatchCoreInferEngine(cfg, checkpoint=checkpoint, memory=memory)
+    out_dir = Path(out_dir).resolve()
+    rows = infer_one_image(cfg, engine, image, out_dir)
+    manifest_path = out_dir / "proposals.jsonl"
+    write_jsonl(manifest_path, rows)
+    write_run_metadata(
+        out_dir / "run_metadata.json",
+        cfg,
+        extra={
+            "stage": "infer_image",
+            "image": str(Path(image).resolve()),
+            "out_dir": str(out_dir),
+            "checkpoint": str(Path(checkpoint).resolve()) if checkpoint else None,
+            "checkpoint_hash": file_sha256(checkpoint) if checkpoint else None,
+            "memory_bank": str(Path(memory_bank).resolve()) if memory_bank else None,
+            "memory_bank_hash": file_sha256(memory_bank) if memory_bank else None,
+            "memory_vectors": int(memory.shape[0]),
+            "memory_embedding_dim": int(memory.shape[1]),
+            "memory_metadata": _memory_meta_for_json(meta),
+            "proposal_rows": len(rows),
+        },
+    )
+    (out_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (out_dir / "logs" / "infer.log").write_text(
+        f"image={Path(image).resolve()}\nproposal_rows={len(rows)}\nmanifest={manifest_path.resolve()}\n",
+        encoding="utf-8",
+    )
+    return manifest_path

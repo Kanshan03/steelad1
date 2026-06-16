@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import json
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+
+from steelad.utils.jsonl import read_jsonl, write_jsonl
+from steelad.utils.metadata import write_run_metadata
+
+
+@dataclass
+class _ClassificationResult:
+    class_id: int
+    class_name: str
+    confidence: float
+    top_k_results: list[dict[str, Any]]
+    inference_time_ms: float
+
+
+@dataclass
+class _BatchClassificationResult:
+    results: list[_ClassificationResult]
+    total_images: int
+    failed_images: list[str]
+    total_time_ms: float
+
+
+def _normalize_class_names_path(path: str | Path | None, output_path: str | Path) -> str | None:
+    if path is None:
+        return None
+    path = Path(path)
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        return str(path)
+    if isinstance(data, dict):
+        if "class_names" in data and isinstance(data["class_names"], list):
+            normalized = Path(output_path).parent / "_classifier_class_names.normalized.json"
+            normalized.parent.mkdir(parents=True, exist_ok=True)
+            normalized.write_text(json.dumps(data["class_names"], ensure_ascii=False, indent=2), encoding="utf-8")
+            return str(normalized)
+        if all(str(key).isdigit() for key in data):
+            return str(path)
+    return str(path)
+
+
+def _load_class_names(path: str | Path | None, checkpoint_payload: dict[str, Any] | None = None) -> list[str]:
+    if path is not None:
+        with Path(path).open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [str(item) for item in data]
+        if isinstance(data, dict):
+            if isinstance(data.get("class_names"), list):
+                return [str(item) for item in data["class_names"]]
+            if all(str(key).isdigit() for key in data):
+                return [str(data[key]) for key in sorted(data, key=lambda value: int(str(value)))]
+    if checkpoint_payload and isinstance(checkpoint_payload.get("class_names"), list):
+        return [str(item) for item in checkpoint_payload["class_names"]]
+    raise ValueError("Unable to load class names for classifier fallback")
+
+
+def _checkpoint_state_dict(payload: Any) -> dict[str, torch.Tensor]:
+    if isinstance(payload, dict):
+        if "state_dict" in payload:
+            state = payload["state_dict"]
+        elif "model_state_dict" in payload:
+            state = payload["model_state_dict"]
+        else:
+            state = payload
+    else:
+        raise ValueError("Timm fallback expects a checkpoint dictionary")
+    out = {}
+    for key, value in state.items():
+        if key.startswith("module."):
+            key = key[len("module.") :]
+        out[key] = value
+    return out
+
+
+class _TimmCheckpointClassifier:
+    def __init__(self, classifier_cfg: dict[str, Any], class_names_path: str | None):
+        import timm
+
+        self.model_path = Path(classifier_cfg["model_path"])
+        payload = torch.load(self.model_path, map_location="cpu", weights_only=False)
+        architecture = classifier_cfg.get("model_architecture") or payload.get("model_name")
+        if not architecture:
+            raise ValueError("Timm fallback requires model_architecture or checkpoint model_name")
+        self.class_names = _load_class_names(class_names_path, payload)
+        self.device = torch.device(
+            classifier_cfg.get("device", "cuda") if torch.cuda.is_available() else "cpu"
+        )
+        input_size = classifier_cfg.get("input_size") or payload.get("input_size") or [224, 224]
+        if isinstance(input_size, int):
+            input_size = [input_size, input_size]
+        self.input_hw = (int(input_size[0]), int(input_size[1]))
+        self.mean = torch.tensor(payload.get("mean") or [0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        self.std = torch.tensor(payload.get("std") or [0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+        self.top_k = int(classifier_cfg.get("top_k", 5))
+        self.half_precision = bool(classifier_cfg.get("half_precision", False)) and self.device.type == "cuda"
+
+        self.model = timm.create_model(architecture, pretrained=False, num_classes=len(self.class_names))
+        self.model.load_state_dict(_checkpoint_state_dict(payload), strict=True)
+        self.model.to(self.device).eval()
+        if self.half_precision:
+            self.model.half()
+
+    def _load_tensor(self, image: str | Path) -> torch.Tensor:
+        h, w = self.input_hw
+        img = Image.open(image).convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
+        arr_np = np.asarray(img, dtype=np.uint8)
+        arr = torch.from_numpy(arr_np.copy()).permute(2, 0, 1).float().div(255.0).unsqueeze(0)
+        x = (arr - self.mean) / self.std
+        if self.half_precision:
+            x = x.half()
+        return x
+
+    @torch.inference_mode()
+    def predict_batch(
+        self,
+        images: list[str | Path],
+        batch_size: int = 32,
+        return_top_k: int | None = None,
+    ) -> _BatchClassificationResult:
+        top_k = min(int(return_top_k or self.top_k), len(self.class_names))
+        started = time.perf_counter()
+        results: list[_ClassificationResult] = []
+        failed_images: list[str] = []
+        pending: list[tuple[str, torch.Tensor]] = []
+
+        def flush() -> None:
+            if not pending:
+                return
+            batch_paths = [item[0] for item in pending]
+            batch = torch.cat([item[1] for item in pending], dim=0).to(self.device, non_blocking=True)
+            batch_started = time.perf_counter()
+            logits = self.model(batch)
+            probs = torch.softmax(logits.float(), dim=1)
+            values, indices = torch.topk(probs, k=top_k, dim=1)
+            elapsed_ms = (time.perf_counter() - batch_started) * 1000.0 / max(len(batch_paths), 1)
+            for row_values, row_indices in zip(values.cpu(), indices.cpu(), strict=True):
+                top_rows = [
+                    {
+                        "class_id": int(idx),
+                        "class_name": self.class_names[int(idx)],
+                        "confidence": float(conf),
+                    }
+                    for conf, idx in zip(row_values.tolist(), row_indices.tolist(), strict=True)
+                ]
+                best = top_rows[0]
+                results.append(
+                    _ClassificationResult(
+                        class_id=best["class_id"],
+                        class_name=best["class_name"],
+                        confidence=best["confidence"],
+                        top_k_results=top_rows,
+                        inference_time_ms=elapsed_ms,
+                    )
+                )
+            pending.clear()
+
+        for image in images:
+            try:
+                pending.append((str(image), self._load_tensor(image)))
+                if len(pending) >= batch_size:
+                    flush()
+            except Exception:
+                failed_images.append(str(image))
+        flush()
+        return _BatchClassificationResult(
+            results=results,
+            total_images=len(images),
+            failed_images=failed_images,
+            total_time_ms=(time.perf_counter() - started) * 1000.0,
+        )
+
+
+def _create_classifier(module, classifier_cls, classifier_cfg: dict[str, Any], init_kwargs: dict[str, Any], class_names_path: str | None):
+    factory = classifier_cfg.get("factory")
+    try:
+        if factory:
+            factory_fn = getattr(module, factory)
+            factory_kwargs = dict(init_kwargs)
+            model_path = factory_kwargs.pop("model_path")
+            return factory_fn(model_path, **factory_kwargs)
+        return classifier_cls(**init_kwargs)
+    except Exception:
+        if not classifier_cfg.get("allow_timm_fallback", False):
+            raise
+        return _TimmCheckpointClassifier(classifier_cfg, class_names_path)
+
+
+def classify_proposals_with_external_classifier(
+    manifest_path: str | Path,
+    output_path: str | Path,
+    classifier_cfg: dict[str, Any],
+) -> None:
+    module_search_path = classifier_cfg.get("module_search_path")
+    if module_search_path:
+        sys.path.insert(0, str(module_search_path))
+
+    module_name = classifier_cfg.get("module_name", "image_classifier")
+    class_name = classifier_cfg.get("class_name", "ImageClassifier")
+    module = __import__(module_name, fromlist=[class_name])
+    classifier_cls = getattr(module, class_name)
+
+    rows = list(read_jsonl(manifest_path))
+    crop_rows = [row for row in rows if not row.get("empty") and row.get("crop_path")]
+    crop_paths = [row["crop_path"] for row in crop_rows]
+
+    class_names_path = _normalize_class_names_path(classifier_cfg.get("class_names_path"), output_path)
+    init_kwargs = {
+        "model_path": classifier_cfg["model_path"],
+        "class_names_path": class_names_path,
+        "model_architecture": classifier_cfg.get("model_architecture", "resnet50"),
+        "num_classes": classifier_cfg.get("num_classes"),
+        "device": classifier_cfg.get("device", "cuda"),
+        "input_size": tuple(classifier_cfg.get("input_size", [224, 224])),
+        "top_k": classifier_cfg.get("top_k", 5),
+    }
+    for key in (
+        "use_custom_model",
+        "model_class",
+        "use_full_model",
+        "half_precision",
+        "use_inference_mode",
+        "enable_cudnn_benchmark",
+        "compile_model",
+        "compile_options",
+        "enable_cuda_graphs",
+        "inference_engine",
+        "engine_options",
+    ):
+        if key in classifier_cfg:
+            init_kwargs[key] = classifier_cfg[key]
+
+    failed: set[str] = set()
+    result_iter = iter(())
+    if crop_paths:
+        classifier = _create_classifier(module, classifier_cls, classifier_cfg, init_kwargs, class_names_path)
+        results = classifier.predict_batch(
+            images=crop_paths,
+            batch_size=classifier_cfg.get("batch_size", 32),
+            return_top_k=classifier_cfg.get("top_k", 5),
+        )
+        failed = set(getattr(results, "failed_images", []) or [])
+        result_iter = iter(getattr(results, "results", []) or [])
+
+    out: list[dict] = []
+    for row in rows:
+        crop_path = row.get("crop_path")
+        if row.get("empty") or not crop_path:
+            row.update(
+                {
+                    "classifier_class_id": None,
+                    "classifier_class_name": None,
+                    "classifier_confidence": None,
+                    "classifier_top_k": [],
+                    "classifier_error": None,
+                }
+            )
+            out.append(row)
+            continue
+        if crop_path in failed:
+            row.update(
+                {
+                    "classifier_class_id": None,
+                    "classifier_class_name": None,
+                    "classifier_confidence": None,
+                    "classifier_top_k": [],
+                    "classifier_error": "failed_by_image_classifier",
+                }
+            )
+            out.append(row)
+            continue
+        try:
+            result = next(result_iter)
+        except StopIteration:
+            row.update({"classifier_error": "missing_classifier_result"})
+            out.append(row)
+            continue
+        row.update(
+            {
+                "classifier_class_id": result.class_id,
+                "classifier_class_name": result.class_name,
+                "classifier_confidence": result.confidence,
+                "classifier_top_k": result.top_k_results,
+                "classifier_inference_time_ms": result.inference_time_ms,
+                "classifier_error": None,
+            }
+        )
+        out.append(row)
+
+    output_path = Path(output_path).resolve()
+    write_jsonl(output_path, out)
+    write_run_metadata(
+        output_path.parent / "classifier_run_metadata.json",
+        classifier_cfg,
+        extra={
+            "stage": "classify_proposals",
+            "manifest_path": str(Path(manifest_path).resolve()),
+            "output_path": str(output_path),
+            "input_rows": len(rows),
+            "crop_rows": len(crop_rows),
+            "failed_images": sorted(failed),
+            "classifier_model_path": classifier_cfg.get("model_path"),
+            "classifier_model_architecture": classifier_cfg.get("model_architecture"),
+            "classifier_factory": classifier_cfg.get("factory"),
+            "allow_timm_fallback": classifier_cfg.get("allow_timm_fallback", False),
+        },
+    )

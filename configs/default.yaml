@@ -1,0 +1,154 @@
+project:
+  name: steelad_patchcore
+  root: "D:/desktop/steelad"
+  seed: 42
+  run_root: "D:/desktop/steelad/runs"
+
+hardware:
+  device: "cuda"
+  amp: true
+  matmul_precision: "high"
+  num_workers: 4
+  prefetch_factor: 2
+  pin_memory: true
+
+data:
+  normal_clean_dir: "D:/desktop/steelad/data/normal_clean"
+  raw_unlabeled_dir: "D:/desktop/steelad/data/raw_unlabeled"
+  pasted_defects_dir: "D:/desktop/steelad/data/test_pasted_defects"
+  synthetic_mask_dir: null
+  image_glob: "*.jpg"
+  image_size_wh: [2048, 512]
+  channels: 3
+  split:
+    normal_train_ratio: 0.80
+    normal_val_ratio: 0.20
+    synthetic_train_ratio: 0.80
+    synthetic_val_ratio: 0.20
+
+roi:
+  black_pixel_threshold: 8
+  min_nonblack_ratio_per_col: 0.05
+  min_col_std: 2.0
+  smooth_window: 9
+  min_valid_width: 256
+  margin_x: 8
+  force_height: 512
+
+tiling:
+  enabled: true
+  scales:
+    - name: "512x512"
+      tile_wh: [512, 512]
+      stride_xy: [384, 512]
+    - name: "768x512"
+      tile_wh: [768, 512]
+      stride_xy: [512, 512]
+  pad_mode: "reflect"
+  fuse: "max"
+
+model:
+  backbone: "wide_resnet50_2"
+  weights: "IMAGENET1K_V2"
+  layers: ["layer2", "layer3"]
+  embedding_dim: 1536
+  freeze_until: "layer2"
+  normalize_embedding: true
+
+pretrain_cutpaste:
+  enabled: true
+  input_wh: [512, 512]
+  epochs: 40
+  batch_size: 24
+  lr: 0.0003
+  weight_decay: 0.0001
+  cutpaste_prob: 0.75
+  min_patch_ratio: 0.02
+  max_patch_ratio: 0.18
+  save_path: "artifacts/checkpoints/backbone_cutpaste.pt"
+
+apc_train:
+  enabled: true
+  input_wh: [512, 512]
+  epochs: 80
+  batch_size: 16
+  lr_backbone: 0.00003
+  lr_heads: 0.0003
+  weight_decay: 0.0001
+  loss_weights:
+    cls: 1.0
+    seg: 1.0
+    rec: 0.2
+  use_synthetic_masks: false
+  use_cutpaste_masks_when_no_synthetic_masks: true
+  save_path: "artifacts/checkpoints/apc_feature_adapter.pt"
+
+patchcore:
+  memory_bank:
+    source: "normal_train_only"
+    batch_size: 8
+    coreset_ratio: 0.03
+    coreset_method: "greedy_approx"
+    max_memory_vectors: 250000
+    save_path: "artifacts/memory_bank/memory_bank.pt"
+  knn:
+    k: 9
+    chunk_query: 8192
+    chunk_memory: 65536
+    distance: "l2"
+  anomaly_map:
+    upsample_mode: "bilinear"
+    gaussian_sigma: 4.0
+
+postprocess:
+  threshold:
+    global_quantile: 0.995
+    high_quantile: 0.999
+    min_score: 0.40
+  connected_components:
+    min_area_px: 24
+    min_width_px: 4
+    min_height_px: 4
+    max_area_ratio: 0.25
+    max_aspect_ratio: 60.0
+    min_mean_score: 0.45
+    min_peak_score: 0.65
+    border_exclusion_px: 4
+    invalid_roi_overlap_max: 0.05
+  proposal:
+    padding_px: 24
+    max_proposals_per_image: 5
+    nms_iou: 0.30
+    keep_empty_record: true
+  outputs:
+    save_crops: true
+    save_masks: true
+    save_heatmaps: true
+    save_overlay: true
+
+calibration:
+  target_proposal_recall_iou: 0.10
+  max_avg_proposals_per_normal_image: 1.0
+  max_normal_images: 20
+  max_synthetic_images: 50
+  save_overlay_examples: 20
+  sweep:
+    global_quantile: [0.990, 0.995, 0.997, 0.999]
+    min_area_px: [16, 24, 48, 96]
+    min_peak_score: [0.55, 0.65, 0.75]
+
+classifier_bridge:
+  enabled: false
+  module_search_path: "D:/desktop/steelad/ImageClassifier"
+  module_name: "image_classifier"
+  class_name: "ImageClassifier"
+  factory: "create_classifier_from_checkpoint"
+  allow_timm_fallback: true
+  model_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224_best.pt"
+  class_names_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224_classes.json"
+  model_architecture: "maxvit_tiny_tf_224"
+  num_classes: null
+  device: "cuda"
+  input_size: [224, 224]
+  top_k: 5
+  batch_size: 32

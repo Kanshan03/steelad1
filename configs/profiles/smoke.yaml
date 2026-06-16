@@ -1,0 +1,66 @@
+hardware:
+  device: "cuda"
+  amp: true
+  num_workers: 0
+  pin_memory: true
+
+model:
+  weights: null
+
+tiling:
+  scales:
+    - name: "512x512"
+      tile_wh: [512, 512]
+      stride_xy: [512, 512]
+
+pretrain_cutpaste:
+  batch_size: 1
+  epochs: 1
+  max_images: 4
+  max_steps_per_epoch: 1
+  save_path: "artifacts/checkpoints/smoke_backbone_cutpaste.pt"
+
+apc_train:
+  batch_size: 1
+  epochs: 1
+  max_normal_images: 2
+  max_synthetic_images: 2
+  max_steps_per_epoch: 1
+  save_path: "artifacts/checkpoints/smoke_apc_feature_adapter.pt"
+
+patchcore:
+  memory_bank:
+    max_source_images: 2
+    patch_sample_per_tile: 32
+    coreset_ratio: 0.25
+    max_memory_vectors: 64
+    greedy_candidate_vectors: 256
+    greedy_projection_dim: 32
+    greedy_max_selected: 64
+    save_path: "artifacts/memory_bank/smoke_memory_bank.pt"
+  knn:
+    k: 3
+    chunk_query: 512
+    chunk_memory: 1024
+
+calibration:
+  max_normal_images: 1
+  max_synthetic_images: 1
+  save_overlay_examples: 2
+  sweep:
+    global_quantile: [0.90, 0.95]
+    min_area_px: [4]
+    min_peak_score: [0.05]
+
+postprocess:
+  threshold:
+    global_quantile: 0.95
+    min_score: 0.20
+  connected_components:
+    min_area_px: 4
+    min_width_px: 1
+    min_height_px: 1
+    min_mean_score: 0.05
+    min_peak_score: 0.05
+  proposal:
+    max_proposals_per_image: 3

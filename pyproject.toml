@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steelad"
+version = "0.1.0"
+description = "Training-based PatchCore proposal generator for steel strip surface anomaly detection."
+requires-python = "==3.10.*"
+dependencies = [
+  "numpy>=2.0,<3",
+  "pillow>=10.4",
+  "opencv-python>=4.10",
+  "scipy>=1.14",
+  "scikit-image>=0.24",
+  "scikit-learn>=1.5",
+  "pydantic>=2.8",
+  "pyyaml>=6.0.2",
+  "typer>=0.12",
+  "rich>=13.7",
+  "loguru>=0.7",
+  "tqdm>=4.66",
+  "pandas>=2.2",
+  "matplotlib>=3.9",
+  "tensorboard>=2.17",
+  "timm>=1.0,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "ruff>=0.6",
+  "mypy>=1.11",
+  "types-PyYAML>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

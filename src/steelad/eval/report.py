@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import csv
+import json
+import random
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from steelad.utils.jsonl import read_jsonl
+from steelad.utils.metadata import file_sha256, utc_now_iso
+
+
+def summarize_manifest(manifest_path: str | Path) -> dict:
+    rows = list(read_jsonl(manifest_path))
+    nonempty = [row for row in rows if not row.get("empty")]
+    images = {row.get("image_path") for row in rows}
+    return {
+        "rows": len(rows),
+        "images": len(images),
+        "nonempty_proposals": len(nonempty),
+        "avg_proposals_per_image": len(nonempty) / max(len(images), 1),
+    }
+
+
+def validate_manifest(manifest_path: str | Path) -> dict:
+    rows = list(read_jsonl(manifest_path))
+    errors: list[str] = []
+    image_seen: set[str] = set()
+    for idx, row in enumerate(rows, start=1):
+        prefix = f"row {idx}"
+        image_path = row.get("image_path")
+        image_seen.add(str(image_path))
+        if not image_path:
+            errors.append(f"{prefix}: missing image_path")
+            continue
+
+        image_wh: tuple[int, int] | None = None
+        if Path(image_path).exists():
+            with Image.open(image_path) as image:
+                image_wh = image.size
+
+        roi = row.get("valid_roi_xyxy")
+        if not isinstance(roi, list) or len(roi) != 4:
+            errors.append(f"{prefix}: invalid valid_roi_xyxy")
+
+        heatmap_path = row.get("heatmap_path")
+        if heatmap_path and not Path(heatmap_path).exists():
+            errors.append(f"{prefix}: missing heatmap_path {heatmap_path}")
+
+        if row.get("empty"):
+            if row.get("crop_path") is not None or row.get("bbox_xyxy") is not None:
+                errors.append(f"{prefix}: empty row should not contain crop_path or bbox_xyxy")
+            continue
+
+        bbox = row.get("bbox_xyxy")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            errors.append(f"{prefix}: invalid bbox_xyxy")
+        elif image_wh is not None:
+            x1, y1, x2, y2 = bbox
+            w, h = image_wh
+            if not (0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h):
+                errors.append(f"{prefix}: bbox out of image bounds {bbox} for {image_wh}")
+
+        crop_path = row.get("crop_path")
+        if not crop_path:
+            errors.append(f"{prefix}: non-empty row missing crop_path")
+        elif not Path(crop_path).exists():
+            errors.append(f"{prefix}: missing crop_path {crop_path}")
+        else:
+            with Image.open(crop_path) as crop:
+                if crop.width <= 0 or crop.height <= 0:
+                    errors.append(f"{prefix}: empty crop image {crop_path}")
+
+        mask_path = row.get("mask_path")
+        if mask_path and not Path(mask_path).exists():
+            errors.append(f"{prefix}: missing mask_path {mask_path}")
+
+    return {
+        **summarize_manifest(manifest_path),
+        "valid": not errors,
+        "errors": errors,
+        "image_records": len(image_seen),
+    }
+
+
+def _safe_name(value: Any) -> str:
+    text = str(value or "none")
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", text)
+    return text.strip("._") or "none"
+
+
+def _json_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _score(row: dict) -> float:
+    try:
+        return float(row.get("score") or row.get("proposal_score") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _image_id(row: dict) -> str:
+    if row.get("image_id"):
+        return str(row["image_id"])
+    image_path = row.get("image_path")
+    if image_path:
+        return Path(str(image_path)).stem
+    proposal_id = row.get("proposal_id")
+    return str(proposal_id or "unknown")
+
+
+def _overlay_source(row: dict, run_dir: Path) -> Path | None:
+    overlay_path = row.get("overlay_path")
+    if overlay_path:
+        path = Path(overlay_path)
+        if path.exists():
+            return path
+    inferred = run_dir / "overlays" / f"{_image_id(row)}.png"
+    if inferred.exists():
+        return inferred
+    heatmap_path = row.get("heatmap_path")
+    if heatmap_path and Path(heatmap_path).exists():
+        return Path(heatmap_path)
+    return None
+
+
+def _is_probable_normal_source(row: dict) -> bool:
+    if row.get("label") == 0:
+        return True
+    split = str(row.get("split") or "").lower()
+    if split in {"normal", "normal_train", "normal_val", "normal_clean"}:
+        return True
+    image_path = str(row.get("image_path") or "").replace("\\", "/").lower()
+    return "/normal_clean/" in image_path or image_path.endswith("/normal_clean")
+
+
+def _copy_review_overlay(row: dict, run_dir: Path, dst_dir: Path, rank: int) -> str | None:
+    src = _overlay_source(row, run_dir)
+    if src is None:
+        return None
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    proposal_id = row.get("proposal_id") or _image_id(row)
+    dst_name = f"{rank:04d}_score-{_score(row):.4f}_{_safe_name(proposal_id)}{src.suffix}"
+    dst = dst_dir / dst_name
+    shutil.copy2(src, dst)
+    return str(dst.resolve())
+
+
+def _review_sheet_row(row: dict, group: str, review_overlay_path: str | None) -> dict:
+    return {
+        "review_group": group,
+        "image_id": _image_id(row),
+        "proposal_id": row.get("proposal_id"),
+        "image_path": row.get("image_path"),
+        "bbox_xyxy": _json_cell(row.get("bbox_xyxy")),
+        "score": _score(row),
+        "score_peak": row.get("score_peak"),
+        "score_mean": row.get("score_mean"),
+        "crop_path": row.get("crop_path"),
+        "mask_path": row.get("mask_path"),
+        "heatmap_path": row.get("heatmap_path"),
+        "review_overlay_path": review_overlay_path,
+        "classifier_class_id": row.get("classifier_class_id"),
+        "classifier_class_name": row.get("classifier_class_name"),
+        "classifier_confidence": row.get("classifier_confidence"),
+        "classifier_top_k": _json_cell(row.get("classifier_top_k")),
+        "review_label": "",
+        "review_notes": "",
+    }
+
+
+def create_review_package(
+    run_dir: str | Path,
+    manifest_path: str | Path | None = None,
+    top_k: int = 50,
+    random_normals: int = 50,
+    false_positive_k: int = 50,
+    seed: int = 42,
+) -> dict:
+    run_dir = Path(run_dir).resolve()
+    manifest = Path(manifest_path).resolve() if manifest_path else run_dir / "proposals.jsonl"
+    rows = list(read_jsonl(manifest))
+    review_dir = run_dir / "review"
+    top_dir = review_dir / "top_score_overlays"
+    normal_dir = review_dir / "random_normal_overlays"
+    fp_dir = review_dir / "false_positive_candidates"
+    for directory in (top_dir, normal_dir, fp_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    sheet_rows: list[dict] = []
+    nonempty = sorted((row for row in rows if not row.get("empty")), key=_score, reverse=True)
+    for rank, row in enumerate(nonempty[: max(top_k, 0)], start=1):
+        copied = _copy_review_overlay(row, run_dir, top_dir, rank)
+        sheet_rows.append(_review_sheet_row(row, "top_score_overlays", copied))
+
+    empty_rows = [row for row in rows if row.get("empty")]
+    rng = random.Random(seed)
+    rng.shuffle(empty_rows)
+    for rank, row in enumerate(empty_rows[: max(random_normals, 0)], start=1):
+        copied = _copy_review_overlay(row, run_dir, normal_dir, rank)
+        sheet_rows.append(_review_sheet_row(row, "random_normal_overlays", copied))
+
+    fp_rows = [row for row in nonempty if _is_probable_normal_source(row)]
+    for rank, row in enumerate(fp_rows[: max(false_positive_k, 0)], start=1):
+        copied = _copy_review_overlay(row, run_dir, fp_dir, rank)
+        sheet_rows.append(_review_sheet_row(row, "false_positive_candidates", copied))
+
+    sheet_path = review_dir / "review_sheet.csv"
+    fieldnames = [
+        "review_group",
+        "image_id",
+        "proposal_id",
+        "image_path",
+        "bbox_xyxy",
+        "score",
+        "score_peak",
+        "score_mean",
+        "crop_path",
+        "mask_path",
+        "heatmap_path",
+        "review_overlay_path",
+        "classifier_class_id",
+        "classifier_class_name",
+        "classifier_confidence",
+        "classifier_top_k",
+        "review_label",
+        "review_notes",
+    ]
+    with sheet_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(sheet_rows)
+
+    return {
+        "review_dir": str(review_dir),
+        "review_sheet": str(sheet_path),
+        "top_score_overlays": len(list(top_dir.glob("*"))),
+        "random_normal_overlays": len(list(normal_dir.glob("*"))),
+        "false_positive_candidates": len(list(fp_dir.glob("*"))),
+        "sheet_rows": len(sheet_rows),
+        "manifest": str(manifest),
+    }
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _file_record(path: Path, run_dir: Path, include_hashes: bool) -> dict:
+    stat = path.stat()
+    record = {
+        "relative_path": path.relative_to(run_dir).as_posix(),
+        "size_bytes": stat.st_size,
+        "last_write_time_utc": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z"),
+    }
+    if include_hashes:
+        record["sha256"] = file_sha256(path)
+    return record
+
+
+def _manifest_report(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    result = validate_manifest(path)
+    return {
+        "path": str(path.resolve()),
+        "summary": {key: value for key, value in result.items() if key != "errors"},
+        "errors": result["errors"],
+    }
+
+
+def _review_summary(review_dir: Path) -> dict:
+    sheet_path = review_dir / "review_sheet.csv"
+    return {
+        "exists": review_dir.exists(),
+        "review_sheet": str(sheet_path.resolve()) if sheet_path.exists() else None,
+        "top_score_overlays": len(list((review_dir / "top_score_overlays").glob("*"))),
+        "random_normal_overlays": len(list((review_dir / "random_normal_overlays").glob("*"))),
+        "false_positive_candidates": len(list((review_dir / "false_positive_candidates").glob("*"))),
+    }
+
+
+def export_run_manifest(
+    run_dir: str | Path,
+    output: str | Path | None = None,
+    include_hashes: bool = True,
+) -> dict:
+    run_dir = Path(run_dir).resolve()
+    output_path = Path(output).resolve() if output else run_dir / "run_manifest.json"
+    files = [
+        _file_record(path, run_dir, include_hashes)
+        for path in sorted(run_dir.rglob("*"))
+        if path.is_file() and path.resolve() != output_path
+    ]
+    payload = {
+        "generated_at": utc_now_iso(),
+        "run_dir": str(run_dir),
+        "run_id": run_dir.name,
+        "run_metadata": _read_json(run_dir / "run_metadata.json"),
+        "classifier_run_metadata": _read_json(run_dir / "classifier_run_metadata.json"),
+        "manifests": {
+            "proposals": _manifest_report(run_dir / "proposals.jsonl"),
+            "classified_proposals": _manifest_report(run_dir / "classified_proposals.jsonl"),
+        },
+        "review": _review_summary(run_dir / "review"),
+        "files": files,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    return payload

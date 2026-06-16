@@ -1,0 +1,1 @@
+"""Postprocessing for anomaly maps."""

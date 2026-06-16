@@ -1,0 +1,9 @@
+hardware:
+  num_workers: 4
+patchcore:
+  knn:
+    chunk_query: 4096
+    chunk_memory: 32768
+postprocess:
+  proposal:
+    max_proposals_per_image: 3
