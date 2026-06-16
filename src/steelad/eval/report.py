@@ -5,6 +5,7 @@ import json
 import random
 import re
 import shutil
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -90,7 +91,7 @@ def validate_manifest(manifest_path: str | Path) -> dict:
 
 def _safe_name(value: Any) -> str:
     text = str(value or "none")
-    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", text)
+    text = re.sub(r"[^\w.-]+", "_", text, flags=re.UNICODE)
     return text.strip("._") or "none"
 
 
@@ -289,6 +290,12 @@ def _review_summary(review_dir: Path) -> dict:
     return {
         "exists": review_dir.exists(),
         "review_sheet": str(sheet_path.resolve()) if sheet_path.exists() else None,
+        "classifier_summary": str((review_dir / "classifier_summary.csv").resolve())
+        if (review_dir / "classifier_summary.csv").exists()
+        else None,
+        "classifier_candidates": str((review_dir / "classifier_candidates.csv").resolve())
+        if (review_dir / "classifier_candidates.csv").exists()
+        else None,
         "top_score_overlays": len(list((review_dir / "top_score_overlays").glob("*"))),
         "random_normal_overlays": len(list((review_dir / "random_normal_overlays").glob("*"))),
         "false_positive_candidates": len(list((review_dir / "false_positive_candidates").glob("*"))),
@@ -326,3 +333,169 @@ def export_run_manifest(
         encoding="utf-8",
     )
     return payload
+
+
+def _classifier_confidence(row: dict) -> float:
+    try:
+        return float(row.get("classifier_confidence") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_background_class(class_name: str, background_keywords: tuple[str, ...]) -> bool:
+    return any(keyword and keyword in class_name for keyword in background_keywords)
+
+
+def _copy_candidate_file(
+    src_path: str | None,
+    dst_dir: Path,
+    rank: int,
+    row: dict,
+    score: float,
+) -> str | None:
+    if not src_path:
+        return None
+    src = Path(src_path)
+    if not src.exists():
+        return None
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    proposal_id = _safe_name(row.get("proposal_id") or _image_id(row))
+    dst = dst_dir / f"{rank:04d}_conf-{score:.4f}_{proposal_id}{src.suffix}"
+    shutil.copy2(src, dst)
+    return str(dst.resolve())
+
+
+def create_classifier_report(
+    run_dir: str | Path,
+    manifest_path: str | Path | None = None,
+    top_per_class: int = 50,
+    background_keywords: tuple[str, ...] = ("背景",),
+) -> dict:
+    run_dir = Path(run_dir).resolve()
+    manifest = Path(manifest_path).resolve() if manifest_path else run_dir / "classified_proposals.jsonl"
+    rows = [row for row in read_jsonl(manifest) if not row.get("empty") and row.get("classifier_class_name")]
+
+    review_dir = run_dir / "review"
+    summary_path = review_dir / "classifier_summary.csv"
+    candidates_path = review_dir / "classifier_candidates.csv"
+    crop_root = review_dir / "classifier_top_crops"
+    overlay_root = review_dir / "classifier_top_overlays"
+    review_dir.mkdir(parents=True, exist_ok=True)
+
+    by_class: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        by_class[str(row.get("classifier_class_name"))].append(row)
+
+    summary_rows: list[dict[str, Any]] = []
+    candidate_rows: list[dict[str, Any]] = []
+    for class_name in sorted(by_class):
+        class_rows = sorted(by_class[class_name], key=_classifier_confidence, reverse=True)
+        confidences = [_classifier_confidence(row) for row in class_rows]
+        proposal_scores = [_score(row) for row in class_rows]
+        class_id = class_rows[0].get("classifier_class_id")
+        summary_rows.append(
+            {
+                "classifier_class_id": class_id,
+                "classifier_class_name": class_name,
+                "is_background": _is_background_class(class_name, background_keywords),
+                "proposal_count": len(class_rows),
+                "image_count": len({row.get("image_path") for row in class_rows}),
+                "mean_confidence": sum(confidences) / max(len(confidences), 1),
+                "max_confidence": max(confidences) if confidences else 0.0,
+                "mean_proposal_score": sum(proposal_scores) / max(len(proposal_scores), 1),
+            }
+        )
+
+        safe_class = _safe_name(f"{class_id}_{class_name}")
+        for rank, row in enumerate(class_rows[: max(top_per_class, 0)], start=1):
+            copied_crop = _copy_candidate_file(
+                row.get("crop_path"),
+                crop_root / safe_class,
+                rank,
+                row,
+                _classifier_confidence(row),
+            )
+            copied_overlay = _copy_candidate_file(
+                str(_overlay_source(row, run_dir)) if _overlay_source(row, run_dir) else None,
+                overlay_root / safe_class,
+                rank,
+                row,
+                _classifier_confidence(row),
+            )
+            candidate_rows.append(
+                {
+                    "classifier_class_id": class_id,
+                    "classifier_class_name": class_name,
+                    "is_background": _is_background_class(class_name, background_keywords),
+                    "rank_in_class": rank,
+                    "classifier_confidence": _classifier_confidence(row),
+                    "proposal_score": _score(row),
+                    "image_id": _image_id(row),
+                    "proposal_id": row.get("proposal_id"),
+                    "image_path": row.get("image_path"),
+                    "bbox_xyxy": _json_cell(row.get("bbox_xyxy")),
+                    "crop_path": row.get("crop_path"),
+                    "mask_path": row.get("mask_path"),
+                    "heatmap_path": row.get("heatmap_path"),
+                    "copied_crop_path": copied_crop,
+                    "copied_overlay_path": copied_overlay,
+                    "classifier_top_k": _json_cell(row.get("classifier_top_k")),
+                    "review_label": "",
+                    "review_notes": "",
+                }
+            )
+
+    with summary_path.open("w", encoding="utf-8-sig", newline="") as f:
+        fieldnames = [
+            "classifier_class_id",
+            "classifier_class_name",
+            "is_background",
+            "proposal_count",
+            "image_count",
+            "mean_confidence",
+            "max_confidence",
+            "mean_proposal_score",
+        ]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(summary_rows)
+
+    with candidates_path.open("w", encoding="utf-8-sig", newline="") as f:
+        fieldnames = [
+            "classifier_class_id",
+            "classifier_class_name",
+            "is_background",
+            "rank_in_class",
+            "classifier_confidence",
+            "proposal_score",
+            "image_id",
+            "proposal_id",
+            "image_path",
+            "bbox_xyxy",
+            "crop_path",
+            "mask_path",
+            "heatmap_path",
+            "copied_crop_path",
+            "copied_overlay_path",
+            "classifier_top_k",
+            "review_label",
+            "review_notes",
+        ]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(candidate_rows)
+
+    background_count = sum(
+        row["proposal_count"] for row in summary_rows if row["is_background"]
+    )
+    return {
+        "manifest": str(manifest),
+        "summary_csv": str(summary_path),
+        "candidates_csv": str(candidates_path),
+        "classes": len(summary_rows),
+        "candidate_rows": len(candidate_rows),
+        "classified_proposals": len(rows),
+        "background_proposals": background_count,
+        "non_background_proposals": len(rows) - background_count,
+        "top_per_class": top_per_class,
+    }

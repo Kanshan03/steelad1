@@ -6,7 +6,7 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
-from steelad.eval.report import create_review_package, export_run_manifest
+from steelad.eval.report import create_classifier_report, create_review_package, export_run_manifest
 from steelad.utils.jsonl import write_jsonl
 
 
@@ -108,3 +108,28 @@ def test_export_run_manifest_includes_summaries_and_hashes():
 
     written = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert written["run_dir"] == str(run_dir.resolve())
+
+
+def test_create_classifier_report_groups_by_class():
+    run_dir = _make_run()
+    result = create_classifier_report(
+        run_dir,
+        manifest_path=run_dir / "classified_proposals.jsonl",
+        top_per_class=1,
+    )
+
+    assert result["classes"] == 1
+    assert result["candidate_rows"] == 1
+    assert result["non_background_proposals"] == 1
+    assert Path(result["summary_csv"]).exists()
+    assert Path(result["candidates_csv"]).exists()
+
+    with Path(result["summary_csv"]).open("r", encoding="utf-8-sig", newline="") as f:
+        summary_rows = list(csv.DictReader(f))
+    assert summary_rows[0]["classifier_class_name"] == "scratch"
+    assert summary_rows[0]["proposal_count"] == "1"
+
+    with Path(result["candidates_csv"]).open("r", encoding="utf-8-sig", newline="") as f:
+        candidate_rows = list(csv.DictReader(f))
+    assert candidate_rows[0]["copied_crop_path"]
+    assert Path(candidate_rows[0]["copied_crop_path"]).exists()

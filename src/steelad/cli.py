@@ -192,5 +192,21 @@ def export_run_manifest(
     print({"output": str((output or run_dir / "run_manifest.json").resolve()), "files": len(payload["files"])})
 
 
+@app.command("classifier-report")
+def classifier_report(
+    run_dir: Annotated[Path, typer.Option("--run-dir")],
+    manifest: Annotated[Path | None, typer.Option("--manifest")] = None,
+    top_per_class: Annotated[int, typer.Option("--top-per-class")] = 50,
+) -> None:
+    from steelad.eval.report import create_classifier_report
+
+    output = create_classifier_report(
+        run_dir,
+        manifest_path=manifest,
+        top_per_class=top_per_class,
+    )
+    print(output)
+
+
 if __name__ == "__main__":
     app()
