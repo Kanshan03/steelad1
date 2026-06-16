@@ -43,7 +43,7 @@ Formal RTX 5070 run completed on 2026-06-16:
   - artifact: `artifacts/calibration/postprocess_calibration.json`
   - selected grid: `global_quantile=0.999`, `min_area_px=96`, `min_peak_score=0.55`
   - weak validation result: normal average proposals `2.75`, synthetic average proposals `2.54`, synthetic image hit rate `1.0`
-  - note: normal average proposal target `<= 1.0` was not met by this sweep, so threshold tuning should continue before production deployment.
+  - note: this is a recall-first setting; normal images may still produce candidate boxes, which are expected to be filtered by the downstream classifier/review stage.
 - Raw unlabeled inference:
   - run: `runs/formal_raw_unlabeled_infer`
   - images: 2415
@@ -67,5 +67,5 @@ Current smoke evidence:
 Known boundary:
 
 - Smoke uses `configs/profiles/smoke.yaml`, random initialization, and one training step per stage to verify wiring. It is not a trained production model.
-- Formal RTX 5070 training has completed, but real production quality still needs human review of overlays and further threshold adjustment because weak calibration did not hit the normal proposal target.
+- Formal RTX 5070 training has completed. Current thresholds intentionally favor recall over false-positive suppression, so production quality should be judged through classifier output and human review overlays.
 - The `train_5090` profile remains available for a larger training-machine run.

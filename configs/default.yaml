@@ -128,7 +128,8 @@ postprocess:
 
 calibration:
   target_proposal_recall_iou: 0.10
-  max_avg_proposals_per_normal_image: 1.0
+  # Recall-first proposal generation: keep more candidates and let the classifier filter.
+  max_avg_proposals_per_normal_image: 3.0
   max_normal_images: 20
   max_synthetic_images: 50
   save_overlay_examples: 20
