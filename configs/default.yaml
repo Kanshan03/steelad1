@@ -109,6 +109,15 @@ patchcore:
       high_quantile: 0.995
       fuse_weight: 0.8
       fuse: "max"
+    small_contrast:
+      enabled: false
+      kernel_px: 17
+      dark_weight: 0.8
+      bright_weight: 1.0
+      low_quantile: 0.5
+      high_quantile: 0.995
+      fuse_weight: 0.4
+      fuse: "max"
 
 postprocess:
   threshold:
@@ -130,6 +139,12 @@ postprocess:
     invalid_roi_overlap_max: 0.05
   proposal:
     padding_px: 24
+    adaptive_padding:
+      enabled: false
+      small_long_side_px: 32
+      small_padding_px: 16
+      large_long_side_px: 96
+      large_padding_px: 80
     max_proposals_per_image: 5
     nms_iou: 0.30
     keep_empty_record: true

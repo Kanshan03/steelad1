@@ -67,3 +67,37 @@ def photometric_anomaly_map(
     normalized_crop = np.maximum((residual_crop - lo) / max(hi - lo, eps), 0.0)
     residual[roi.y1 : roi.y2, roi.x1 : roi.x2] = normalized_crop
     return residual.astype(np.float32)
+
+
+def small_contrast_anomaly_map(
+    gray: np.ndarray,
+    roi: ValidROI,
+    kernel_px: int = 17,
+    dark_weight: float = 0.8,
+    bright_weight: float = 1.0,
+    low_quantile: float = 0.5,
+    high_quantile: float = 0.995,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Small-scale contrast map for tiny shallow bright/dark defects."""
+    gray_f = gray.astype(np.float32)
+    residual = np.zeros_like(gray_f, dtype=np.float32)
+    crop = gray_f[roi.y1 : roi.y2, roi.x1 : roi.x2]
+    if crop.size == 0:
+        return residual
+
+    kernel_px = max(3, int(kernel_px))
+    kernel_px += 1 - kernel_px % 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_px, kernel_px))
+    bright = cv2.morphologyEx(crop, cv2.MORPH_TOPHAT, kernel) * float(bright_weight)
+    dark = cv2.morphologyEx(crop, cv2.MORPH_BLACKHAT, kernel) * float(dark_weight)
+    residual_crop = np.maximum(bright, dark).astype(np.float32)
+
+    values = residual_crop.reshape(-1)
+    if values.size == 0:
+        return residual
+    lo = float(np.quantile(values, low_quantile))
+    hi = float(np.quantile(values, high_quantile))
+    normalized_crop = np.maximum((residual_crop - lo) / max(hi - lo, eps), 0.0)
+    residual[roi.y1 : roi.y2, roi.x1 : roi.x2] = normalized_crop
+    return residual.astype(np.float32)

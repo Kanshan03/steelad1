@@ -35,6 +35,27 @@ def expand_bbox(
     return clipped
 
 
+def adaptive_padding_for_bbox(bbox: list[int], cfg: dict) -> int:
+    base_padding = int(cfg.get("padding_px", 24))
+    adaptive = cfg.get("adaptive_padding", {})
+    if not adaptive.get("enabled", False):
+        return base_padding
+
+    x1, y1, x2, y2 = bbox
+    long_side = max(max(0, x2 - x1), max(0, y2 - y1))
+    small_side = max(1, int(adaptive.get("small_long_side_px", 32)))
+    large_side = max(small_side + 1, int(adaptive.get("large_long_side_px", 96)))
+    small_padding = int(adaptive.get("small_padding_px", max(0, base_padding // 3)))
+    large_padding = int(adaptive.get("large_padding_px", max(base_padding, small_padding)))
+
+    if long_side <= small_side:
+        return small_padding
+    if long_side >= large_side:
+        return large_padding
+    ratio = (long_side - small_side) / (large_side - small_side)
+    return int(round(small_padding + ratio * (large_padding - small_padding)))
+
+
 def crop_rgb(rgb: np.ndarray, bbox: list[int]) -> np.ndarray:
     x1, y1, x2, y2 = bbox
     return rgb[y1:y2, x1:x2]

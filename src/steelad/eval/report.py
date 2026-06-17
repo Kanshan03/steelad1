@@ -433,6 +433,9 @@ def _display_bbox(
     clip_xyxy = row.get("valid_roi_xyxy") if clip_to_roi else None
     if not use_expanded_bbox:
         return bbox
+    crop_bbox = row.get("crop_bbox_xyxy")
+    if isinstance(crop_bbox, list) and len(crop_bbox) == 4:
+        return [int(value) for value in crop_bbox]
     from steelad.postprocess.crops import expand_bbox
 
     return expand_bbox(

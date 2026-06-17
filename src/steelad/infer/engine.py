@@ -18,10 +18,11 @@ from steelad.patchcore.anomaly_map import (
     patch_scores_to_anomaly_map,
     photometric_anomaly_map,
     robust_normalize_map,
+    small_contrast_anomaly_map,
 )
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
-from steelad.postprocess.crops import expand_bbox, save_proposal_crop
+from steelad.postprocess.crops import adaptive_padding_for_bbox, expand_bbox, save_proposal_crop
 from steelad.postprocess.proposals import Proposal, proposals_from_anomaly_map
 from steelad.utils.jsonl import write_jsonl
 from steelad.utils.metadata import file_sha256, write_run_metadata
@@ -35,6 +36,16 @@ def _manifest_path(path: Path | None) -> str | None:
 
 def _memory_meta_for_json(meta: dict) -> dict:
     return {key: value for key, value in meta.items() if key != "memory"}
+
+
+def _fuse_auxiliary_map(fused: np.ndarray, auxiliary: np.ndarray, cfg: dict, label: str) -> np.ndarray:
+    auxiliary = auxiliary * float(cfg.get("fuse_weight", 1.0))
+    fuse_mode = cfg.get("fuse", "max")
+    if fuse_mode == "max":
+        return np.maximum(fused, auxiliary)
+    if fuse_mode == "add":
+        return fused + auxiliary
+    raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
 
 
 class PatchCoreInferEngine:
@@ -99,14 +110,19 @@ class PatchCoreInferEngine:
                 low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
                 high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
             )
-            photo *= float(photometric_cfg.get("fuse_weight", 0.8))
-            fuse_mode = photometric_cfg.get("fuse", "max")
-            if fuse_mode == "max":
-                fused = np.maximum(fused, photo)
-            elif fuse_mode == "add":
-                fused = fused + photo
-            else:
-                raise ValueError(f"Unsupported photometric anomaly fuse mode: {fuse_mode}")
+            fused = _fuse_auxiliary_map(fused, photo, photometric_cfg, "photometric")
+        small_cfg = amap_cfg.get("small_contrast", {})
+        if small_cfg.get("enabled", False):
+            small = small_contrast_anomaly_map(
+                gray,
+                roi,
+                kernel_px=int(small_cfg.get("kernel_px", 17)),
+                dark_weight=float(small_cfg.get("dark_weight", 0.8)),
+                bright_weight=float(small_cfg.get("bright_weight", 1.0)),
+                low_quantile=float(small_cfg.get("low_quantile", 0.5)),
+                high_quantile=float(small_cfg.get("high_quantile", 0.995)),
+            )
+            fused = _fuse_auxiliary_map(fused, small, small_cfg, "small_contrast")
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
         return fused, roi.as_xyxy()
@@ -157,6 +173,7 @@ def _proposal_row(
     mask_path: Path | None,
     heatmap_path: Path,
     padding: int,
+    crop_bbox_xyxy: list[int] | None = None,
 ) -> dict:
     if proposal is None:
         return {
@@ -169,6 +186,7 @@ def _proposal_row(
             "score_peak": 0.0,
             "score_mean": 0.0,
             "crop_path": None,
+            "crop_bbox_xyxy": None,
             "mask_path": None,
             "heatmap_path": _manifest_path(heatmap_path),
             "tile_scale": "fused",
@@ -186,6 +204,7 @@ def _proposal_row(
         "score_peak": float(proposal.score_peak),
         "score_mean": float(proposal.score_mean),
         "crop_path": _manifest_path(crop_path),
+        "crop_bbox_xyxy": crop_bbox_xyxy,
         "mask_path": _manifest_path(mask_path),
         "heatmap_path": _manifest_path(heatmap_path),
         "tile_scale": "fused",
@@ -210,7 +229,8 @@ def infer_one_image(
     proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
 
     image_id = image_path.stem
-    padding = int(cfg.postprocess["proposal"].get("padding_px", 24))
+    proposal_cfg = cfg.postprocess["proposal"]
+    default_padding = int(proposal_cfg.get("padding_px", 24))
     heatmap_path = out_dir / "heatmaps" / f"{image_id}.png"
     overlay_path = out_dir / "overlays" / f"{image_id}.png"
     _save_heatmap(heatmap_path, amap)
@@ -218,13 +238,14 @@ def infer_one_image(
 
     rows: list[dict] = []
     if not proposals:
-        rows.append(_proposal_row(image_path, image_id, roi_xyxy, None, 0, None, None, heatmap_path, padding))
+        rows.append(_proposal_row(image_path, image_id, roi_xyxy, None, 0, None, None, heatmap_path, default_padding))
         return rows
 
     for i, proposal in enumerate(proposals):
+        padding = adaptive_padding_for_bbox(proposal.bbox_xyxy, proposal_cfg)
         crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg"
         mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png"
-        save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding, clip_xyxy=roi_xyxy)
+        crop_bbox_xyxy = save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding, clip_xyxy=roi_xyxy)
         _save_proposal_mask(
             mask_path,
             amap,
@@ -234,7 +255,18 @@ def infer_one_image(
             clip_xyxy=roi_xyxy,
         )
         rows.append(
-            _proposal_row(image_path, image_id, roi_xyxy, proposal, i, crop_path, mask_path, heatmap_path, padding)
+            _proposal_row(
+                image_path,
+                image_id,
+                roi_xyxy,
+                proposal,
+                i,
+                crop_path,
+                mask_path,
+                heatmap_path,
+                padding,
+                crop_bbox_xyxy,
+            )
         )
     return rows
 
