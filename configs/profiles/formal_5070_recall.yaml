@@ -42,7 +42,7 @@ postprocess:
     morph_close_px: 0
     morph_dilate_px: 9
     border_exclusion_px: 0
-    roi_border_exclusion_px: 24
+    roi_border_exclusion_px: 8
     invalid_roi_overlap_max: 0.0
   proposal:
     padding_px: 48
