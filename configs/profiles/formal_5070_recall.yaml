@@ -19,7 +19,7 @@ patchcore:
       fuse: "max"
 postprocess:
   threshold:
-    global_quantile: 0.990
+    global_quantile: 0.980
     high_quantile: 0.999
     min_score: 0.15
   connected_components:
@@ -37,6 +37,6 @@ postprocess:
     invalid_roi_overlap_max: 0.0
   proposal:
     padding_px: 48
-    max_proposals_per_image: 20
+    max_proposals_per_image: 40
     nms_iou: 0.30
     keep_empty_record: true
