@@ -39,8 +39,8 @@ postprocess:
     max_aspect_ratio: 80.0
     min_mean_score: 0.20
     min_peak_score: 0.25
-    morph_close_px: 0
-    morph_dilate_px: 9
+    morph_close_px: 35
+    morph_dilate_px: 13
     border_exclusion_px: 0
     roi_border_exclusion_px: 8
     invalid_roi_overlap_max: 0.0
