@@ -137,6 +137,23 @@ postprocess:
     border_exclusion_px: 4
     roi_border_exclusion_px: 16
     invalid_roi_overlap_max: 0.05
+  dark_blob:
+    enabled: false
+    background_sigma: 31.0
+    contrast_quantile: 0.99
+    min_contrast: 18.0
+    min_area_px: 24
+    min_width_px: 4
+    min_height_px: 4
+    max_area_ratio: 0.05
+    max_aspect_ratio: 20.0
+    min_fill_ratio: 0.08
+    min_mean_contrast: 18.0
+    min_peak_contrast: 18.0
+    morph_open_px: 0
+    morph_close_px: 9
+    bbox_padding_px: 0
+    suppress_base_overlap_min: 0.75
   proposal:
     padding_px: 24
     adaptive_padding:

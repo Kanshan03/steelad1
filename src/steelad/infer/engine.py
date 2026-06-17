@@ -23,7 +23,12 @@ from steelad.patchcore.anomaly_map import (
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
 from steelad.postprocess.crops import adaptive_padding_for_bbox, expand_bbox, save_proposal_crop
-from steelad.postprocess.proposals import Proposal, proposals_from_anomaly_map
+from steelad.postprocess.proposals import (
+    Proposal,
+    combine_with_supplement_proposals,
+    dark_blob_supplement_proposals,
+    proposals_from_anomaly_map,
+)
 from steelad.utils.jsonl import write_jsonl
 from steelad.utils.metadata import file_sha256, write_run_metadata
 
@@ -227,6 +232,9 @@ def infer_one_image(
     amap, roi_xyxy = engine.infer_image_map(image_path)
     roi = ValidROI(*roi_xyxy)
     proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
+    dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+    if dark_blob_proposals:
+        proposals = combine_with_supplement_proposals(proposals, dark_blob_proposals, cfg.postprocess)
 
     image_id = image_path.stem
     proposal_cfg = cfg.postprocess["proposal"]

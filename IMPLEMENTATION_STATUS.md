@@ -13,6 +13,7 @@ Implemented against `steelad_unsupervised_patchcore_plan.md`:
 - `classifier-report` writes classifier-oriented review outputs: `classifier_summary.csv`, `classifier_candidates.csv`, and per-class top crop/overlay folders.
 - `draw-boxes` writes full-size original-image PNGs with proposal boxes and classifier labels.
 - `export-run-manifest` writes a JSON run inventory with metadata, manifest summaries, review summary, file sizes, timestamps, and optional SHA-256 hashes.
+- Recall profile includes a local grayscale/morphology dark-blob supplement for dark defect body boxes, without globally merging adjacent heatmap candidates.
 
 Verified commands:
 
@@ -87,7 +88,12 @@ Current smoke evidence:
 - `runs/smoke_infer/classified_proposals.jsonl` contains classifier fields for non-empty proposals.
 - `artifacts/memory_bank/smoke_memory_bank.pt` contains `64 x 1536` vectors from 2 normal train images.
 - `runs/smoke_infer/run_metadata.json` records config hash, torch/torchvision/CUDA versions, GPU, checkpoint hash, memory bank hash, and memory source metadata.
-- `pytest -q` currently passes 29 tests.
+- `pytest -q` currently passes 40 tests.
+
+Current recall debug evidence:
+
+- `runs/debug_recall_50_v5_dark_blob/` contains a 50-image recall check with classified proposals and both raw/expanded full-size overlays.
+- For `1018.jpg`, the right-side dark defect body has a local dark-blob candidate at `[1728, 81, 1772, 155]`, while the adjacent left heatmap response remains a separate candidate instead of being merged into one broad box.
 
 Known boundary:
 

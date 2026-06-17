@@ -1,7 +1,13 @@
 import numpy as np
 
 from steelad.data.roi import ValidROI
-from steelad.postprocess.proposals import bbox_iou, proposals_from_anomaly_map
+from steelad.postprocess.proposals import (
+    Proposal,
+    bbox_iou,
+    combine_with_supplement_proposals,
+    dark_blob_supplement_proposals,
+    proposals_from_anomaly_map,
+)
 
 
 def test_bbox_iou():
@@ -106,3 +112,81 @@ def test_proposals_can_dilate_fragmented_response():
     assert proposals[0].bbox_xyxy[1] <= 20
     assert proposals[0].bbox_xyxy[2] >= 86
     assert proposals[0].bbox_xyxy[3] >= 38
+
+
+def test_dark_blob_supplement_boxes_dark_body_without_neighbor_merge():
+    gray = np.full((96, 160), 128, dtype=np.uint8)
+    gray[30:62, 112:140] = 82
+    gray[38:54, 84:100] = 112
+    cfg = {
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "border_exclusion_px": 0,
+            "roi_border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "dark_blob": {
+            "enabled": True,
+            "background_sigma": 9.0,
+            "contrast_quantile": 0.95,
+            "min_contrast": 12.0,
+            "min_area_px": 24,
+            "min_width_px": 4,
+            "min_height_px": 4,
+            "max_area_ratio": 0.2,
+            "max_aspect_ratio": 10.0,
+            "min_fill_ratio": 0.2,
+            "min_mean_contrast": 12.0,
+            "min_peak_contrast": 12.0,
+            "morph_close_px": 5,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+
+    proposals = dark_blob_supplement_proposals(gray, ValidROI(0, 0, 160, 96), cfg)
+
+    assert len(proposals) == 1
+    assert proposals[0].bbox_xyxy[0] >= 108
+    assert proposals[0].bbox_xyxy[2] <= 144
+    assert proposals[0].bbox_xyxy[1] <= 32
+    assert proposals[0].bbox_xyxy[3] >= 60
+
+
+def test_dark_blob_supplement_is_disabled_by_default():
+    gray = np.full((64, 96), 128, dtype=np.uint8)
+    gray[16:36, 52:70] = 58
+    cfg = {
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "border_exclusion_px": 0,
+            "roi_border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+
+    assert dark_blob_supplement_proposals(gray, ValidROI(0, 0, 96, 64), cfg) == []
+
+
+def test_dark_blob_supplement_replaces_overlapping_base_fragment():
+    cfg = {
+        "dark_blob": {"suppress_base_overlap_min": 0.75},
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+    base = [
+        Proposal([1731, 78, 1767, 109], 0.9, 0.9, 0.9, 100),
+        Proposal([1635, 96, 1733, 153], 0.8, 0.8, 0.8, 100),
+    ]
+    supplement = [Proposal([1728, 81, 1772, 155], 1.1, 1.2, 0.9, 100)]
+
+    combined = combine_with_supplement_proposals(base, supplement, cfg)
+
+    assert [p.bbox_xyxy for p in combined] == [[1728, 81, 1772, 155], [1635, 96, 1733, 153]]

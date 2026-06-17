@@ -31,6 +31,19 @@ def bbox_iou(a: list[int], b: list[int]) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def bbox_smaller_overlap(a: list[int], b: list[int]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    smaller = min(area_a, area_b)
+    return inter / smaller if smaller > 0 else 0.0
+
+
 def nms(proposals: list[Proposal], iou_thr: float) -> list[Proposal]:
     proposals = sorted(proposals, key=lambda p: p.score, reverse=True)
     kept: list[Proposal] = []
@@ -38,6 +51,39 @@ def nms(proposals: list[Proposal], iou_thr: float) -> list[Proposal]:
         if all(bbox_iou(proposal.bbox_xyxy, kept_proposal.bbox_xyxy) < iou_thr for kept_proposal in kept):
             kept.append(proposal)
     return kept
+
+
+def select_top_proposals(proposals: list[Proposal], cfg: dict) -> list[Proposal]:
+    proposals = nms(proposals, cfg["proposal"]["nms_iou"])
+    return proposals[: cfg["proposal"]["max_proposals_per_image"]]
+
+
+def combine_with_supplement_proposals(
+    base: list[Proposal],
+    supplements: list[Proposal],
+    cfg: dict,
+) -> list[Proposal]:
+    if not supplements:
+        return select_top_proposals(base, cfg)
+
+    dcfg = cfg.get("dark_blob", {})
+    overlap_min = float(dcfg.get("suppress_base_overlap_min", 0.75))
+    filtered_base = [
+        proposal
+        for proposal in base
+        if all(
+            bbox_smaller_overlap(proposal.bbox_xyxy, supplement.bbox_xyxy) < overlap_min
+            for supplement in supplements
+        )
+    ]
+    return select_top_proposals([*supplements, *filtered_base], cfg)
+
+
+def _odd_kernel_px(px: int) -> int:
+    px = int(px)
+    if px <= 1:
+        return 0
+    return px + 1 - px % 2
 
 
 def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> list[Proposal]:
@@ -112,5 +158,102 @@ def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> li
         score = 0.7 * peak + 0.3 * mean
         out.append(Proposal(bbox, score, peak, mean, int(area)))
 
-    out = nms(out, cfg["proposal"]["nms_iou"])
-    return out[: cfg["proposal"]["max_proposals_per_image"]]
+    return select_top_proposals(out, cfg)
+
+
+def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -> list[Proposal]:
+    dcfg = cfg.get("dark_blob", {})
+    if not dcfg.get("enabled", False):
+        return []
+
+    ccfg = cfg["connected_components"]
+    rx1, ry1, rx2, ry2 = roi.as_xyxy()
+    crop = gray[ry1:ry2, rx1:rx2].astype(np.float32)
+    if crop.size == 0:
+        return []
+
+    sigma = float(dcfg.get("background_sigma", 31.0))
+    if sigma > 0:
+        background = cv2.GaussianBlur(
+            crop,
+            (0, 0),
+            sigmaX=sigma,
+            sigmaY=sigma,
+            borderType=cv2.BORDER_REFLECT101,
+        )
+    else:
+        background = crop
+    dark_residual = np.maximum(background - crop, 0.0).astype(np.float32)
+
+    contrast_quantile = float(dcfg.get("contrast_quantile", 0.99))
+    min_contrast = float(dcfg.get("min_contrast", 18.0))
+    threshold = max(min_contrast, float(np.quantile(dark_residual, contrast_quantile)))
+    binary = (dark_residual >= threshold).astype(np.uint8)
+
+    open_px = _odd_kernel_px(int(dcfg.get("morph_open_px", 0)))
+    if open_px:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_px, open_px))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    close_px = _odd_kernel_px(int(dcfg.get("morph_close_px", 9)))
+    if close_px:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+
+    n_labels, labels, stats, _cent = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    out: list[Proposal] = []
+    h, w = gray.shape
+    roi_area = max(1, (rx2 - rx1) * (ry2 - ry1))
+
+    min_area = int(dcfg.get("min_area_px", max(ccfg["min_area_px"], 24)))
+    min_width = int(dcfg.get("min_width_px", ccfg["min_width_px"]))
+    min_height = int(dcfg.get("min_height_px", ccfg["min_height_px"]))
+    max_area_ratio = float(dcfg.get("max_area_ratio", min(float(ccfg["max_area_ratio"]), 0.05)))
+    max_aspect_ratio = float(dcfg.get("max_aspect_ratio", min(float(ccfg["max_aspect_ratio"]), 20.0)))
+    min_fill_ratio = float(dcfg.get("min_fill_ratio", 0.08))
+    min_mean_contrast = float(dcfg.get("min_mean_contrast", min_contrast))
+    min_peak_contrast = float(dcfg.get("min_peak_contrast", min_contrast))
+    roi_border = int(dcfg.get("roi_border_exclusion_px", ccfg.get("roi_border_exclusion_px", 0)))
+    roi_border_y = int(dcfg.get("roi_border_exclusion_y_px", ccfg.get("roi_border_exclusion_y_px", 0)))
+    bbox_padding = int(dcfg.get("bbox_padding_px", 0))
+
+    for label in range(1, n_labels):
+        x, y, bw, bh, area = stats[label].tolist()
+        if area < min_area or bw < min_width or bh < min_height:
+            continue
+        if area > max_area_ratio * roi_area:
+            continue
+        aspect = max(bw / max(bh, 1), bh / max(bw, 1))
+        if aspect > max_aspect_ratio:
+            continue
+        fill_ratio = area / max(1, bw * bh)
+        if fill_ratio < min_fill_ratio:
+            continue
+
+        bbox = [
+            max(rx1, int(rx1 + x - bbox_padding)),
+            max(ry1, int(ry1 + y - bbox_padding)),
+            min(rx2, int(rx1 + x + bw + bbox_padding)),
+            min(ry2, int(ry1 + y + bh + bbox_padding)),
+        ]
+        border = int(ccfg.get("border_exclusion_px", 0))
+        if border and (bbox[0] <= border or bbox[1] <= border or bbox[2] >= w - border or bbox[3] >= h - border):
+            continue
+        if roi_border and (bbox[0] < rx1 + roi_border or bbox[2] > rx2 - roi_border):
+            continue
+        if roi_border_y and (bbox[1] < ry1 + roi_border_y or bbox[3] > ry2 - roi_border_y):
+            continue
+
+        comp_mask = labels == label
+        vals = dark_residual[comp_mask]
+        peak = float(vals.max())
+        mean = float(vals.mean())
+        if peak < min_peak_contrast or mean < min_mean_contrast:
+            continue
+
+        norm = max(threshold, 1e-6)
+        peak_score = peak / norm
+        mean_score = mean / norm
+        score = 0.7 * peak_score + 0.3 * mean_score
+        out.append(Proposal(bbox, float(score), float(peak_score), float(mean_score), int(area)))
+
+    return select_top_proposals(out, cfg)
