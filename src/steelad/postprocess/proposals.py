@@ -51,6 +51,17 @@ def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> li
 
     global_thr = quantile_threshold(amap2[mask_roi], tcfg["global_quantile"], tcfg.get("min_score", 0.0))
     binary = (amap2 >= global_thr).astype(np.uint8)
+    close_px = int(ccfg.get("morph_close_px", 0))
+    if close_px > 1:
+        close_px += 1 - close_px % 2
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    dilate_px = int(ccfg.get("morph_dilate_px", 0))
+    if dilate_px > 1:
+        dilate_px += 1 - dilate_px % 2
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+        binary = cv2.dilate(binary, kernel, iterations=1)
+    binary[~mask_roi] = 0
 
     n_labels, labels, stats, _cent = cv2.connectedComponentsWithStats(binary, connectivity=8)
     out: list[Proposal] = []
@@ -79,11 +90,15 @@ def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> li
         bbox = [int(x), int(y), int(x + bw), int(y + bh)]
         rx1, ry1, rx2, ry2 = roi.as_xyxy()
         roi_border = int(ccfg.get("roi_border_exclusion_px", 0))
+        roi_border_y = int(ccfg.get("roi_border_exclusion_y_px", 0))
         if roi_border and (
             bbox[0] < rx1 + roi_border
             or bbox[2] > rx2 - roi_border
-            or bbox[1] < ry1 + roi_border
-            or bbox[3] > ry2 - roi_border
+        ):
+            continue
+        if roi_border_y and (
+            bbox[1] < ry1 + roi_border_y
+            or bbox[3] > ry2 - roi_border_y
         ):
             continue
         ix1, iy1 = max(bbox[0], rx1), max(bbox[1], ry1)

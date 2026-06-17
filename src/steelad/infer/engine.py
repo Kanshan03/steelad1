@@ -14,7 +14,11 @@ from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_a
 from steelad.data.transforms import gray_to_tensor
 from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
 from steelad.models.feature_pool import make_patch_embeddings, patch_grid_shape
-from steelad.patchcore.anomaly_map import patch_scores_to_anomaly_map, robust_normalize_map
+from steelad.patchcore.anomaly_map import (
+    patch_scores_to_anomaly_map,
+    photometric_anomaly_map,
+    robust_normalize_map,
+)
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
 from steelad.postprocess.crops import expand_bbox, save_proposal_crop
@@ -83,6 +87,26 @@ class PatchCoreInferEngine:
         else:
             fused = np.maximum.reduce(scale_maps)
             fused = robust_normalize_map(fused)
+        amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
+        photometric_cfg = amap_cfg.get("photometric", {})
+        if photometric_cfg.get("enabled", False):
+            photo = photometric_anomaly_map(
+                gray,
+                roi,
+                gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
+                dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
+                bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
+                low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
+                high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
+            )
+            photo *= float(photometric_cfg.get("fuse_weight", 0.8))
+            fuse_mode = photometric_cfg.get("fuse", "max")
+            if fuse_mode == "max":
+                fused = np.maximum(fused, photo)
+            elif fuse_mode == "add":
+                fused = fused + photo
+            else:
+                raise ValueError(f"Unsupported photometric anomaly fuse mode: {fuse_mode}")
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
         return fused, roi.as_xyxy()

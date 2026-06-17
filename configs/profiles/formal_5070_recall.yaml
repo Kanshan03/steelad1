@@ -7,6 +7,16 @@ patchcore:
   knn:
     chunk_query: 4096
     chunk_memory: 32768
+  anomaly_map:
+    photometric:
+      enabled: true
+      gaussian_sigma: 31.0
+      dark_weight: 1.0
+      bright_weight: 0.6
+      low_quantile: 0.5
+      high_quantile: 0.995
+      fuse_weight: 0.8
+      fuse: "max"
 postprocess:
   threshold:
     global_quantile: 0.990
@@ -20,7 +30,9 @@ postprocess:
     max_aspect_ratio: 80.0
     min_mean_score: 0.20
     min_peak_score: 0.25
-    border_exclusion_px: 4
+    morph_close_px: 0
+    morph_dilate_px: 9
+    border_exclusion_px: 0
     roi_border_exclusion_px: 24
     invalid_roi_overlap_max: 0.0
   proposal:
