@@ -63,3 +63,9 @@ runs/<run_id>/review/
 ├── false_positive_candidates/
 └── review_sheet.csv
 ```
+
+Architecture and reporting materials are under `docs/`:
+
+- `docs/steelad_algorithm_materials.md`: algorithm architecture, data flow, and diagram prompts.
+- `docs/steelad_test_results.md`: training, inference, classifier, and debug result tables.
+- `docs/steelad_web_gpt_prompt.md`: Chinese prompt that can be pasted into web GPT to generate diagrams.
