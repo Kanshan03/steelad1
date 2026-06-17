@@ -2,6 +2,10 @@
 
 Updated: 2026-06-17
 
+Generated architecture diagram using real local run images:
+
+![SteelAD system architecture with real run images](assets/steelad_system_architecture_real_images.png)
+
 ## 1. Project Goal
 
 SteelAD is a Windows-native, recall-first candidate-region generator for 2048x512 grayscale steel strip images.
