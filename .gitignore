@@ -8,6 +8,11 @@ __pycache__/
 
 runs/
 artifacts/
+output/
+docs/SteelAD_三页PPT_算法详细版.md
+docs/SteelAD_三页PPT_算法详细版_codexppt/
+docs/speed_optimization_upload/
+docs/steelad_speed_optimization_upload.zip
 *.pt
 *.pth
 *.onnx
