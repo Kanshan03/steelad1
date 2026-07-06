@@ -81,7 +81,6 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     load_seconds = time.perf_counter() - load_started
-    device = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     done_line("初始化", load_seconds)
 
     if args.warmup > 0:
@@ -98,6 +97,7 @@ def main() -> None:
 
     print("[候选推理] 运行单图推理并生成 heatmap/crops/json...")
     infer_started = time.perf_counter()
+    crop_images = {}
     rows, infer_stage_timing = infer_one_image(
         cfg,
         engine,
@@ -106,6 +106,7 @@ def main() -> None:
         profile_timing=True,
         profile_sync=False,
         return_timing=True,
+        crop_images=crop_images,
     )
     if torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -153,7 +154,12 @@ def main() -> None:
         classifier_started = time.perf_counter()
         classifier_cfg = dict(cfg.classifier_bridge)
         classifier_cfg.update(load_yaml_dict(Path(args.classifier_config)))
-        classifier_stats = classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
+        classifier_stats = classify_proposals_with_external_classifier(
+            manifest_path,
+            classified_manifest_path,
+            classifier_cfg,
+            crop_images=crop_images,
+        )
         classifier_seconds = time.perf_counter() - classifier_started
         box_manifest = classified_manifest_path
         done_line("缺陷分类", classifier_seconds)
@@ -229,6 +235,7 @@ def main() -> None:
         "classifier_seconds": round(classifier_seconds, 3) if args.run_classifier else None,
         "stage_timing_ms": stage_timing_total,
         "classifier_stats": classifier_stats if args.run_classifier else None,
+        "in_memory_crop_count": len(crop_images),
         "total_script_seconds": round(total_seconds, 3),
         "timing_steps": timing_steps,
         "validation": validation,

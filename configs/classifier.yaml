@@ -12,3 +12,6 @@ device: "cuda"
 top_k: 5
 batch_size: 128
 half_precision: true
+input_mode: "in_memory"
+in_memory_jpeg_compat: true
+in_memory_jpeg_quality: 95

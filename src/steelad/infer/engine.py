@@ -8,21 +8,21 @@ import torch
 from PIL import Image, ImageDraw
 
 from steelad.config import Config
-from steelad.data.image_io import gray_to_rgb, load_gray, save_gray
+from steelad.data.image_io import gray_to_rgb, load_gray, save_gray, save_rgb
 from steelad.data.roi import ValidROI, detect_valid_roi
 from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
-from steelad.data.transforms import gray_to_tensor
+from steelad.data.transforms import batch_gray_to_tensor
 from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
 from steelad.models.feature_pool import make_patch_embeddings, patch_grid_shape
 from steelad.patchcore.anomaly_map import (
-    patch_scores_to_anomaly_map,
+    patch_scores_to_anomaly_maps,
     photometric_anomaly_map,
     robust_normalize_map,
     small_contrast_anomaly_map,
 )
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
-from steelad.postprocess.crops import adaptive_padding_for_bbox, expand_bbox, save_proposal_crop
+from steelad.postprocess.crops import adaptive_padding_for_bbox, crop_rgb, expand_bbox
 from steelad.postprocess.proposals import (
     Proposal,
     combine_with_supplement_proposals,
@@ -90,8 +90,17 @@ class PatchCoreInferEngine:
         self.backbone = build_backbone_from_config(cfg)
         load_backbone_checkpoint(self.backbone, checkpoint, device="cpu")
         self.backbone.to(self.device).eval()
-        self.memory = memory.to(self.device).float()
+        self.knn_cfg = dict(cfg.patchcore.get("knn", {}))
+        self.knn_backend = str(self.knn_cfg.get("backend", "cdist")).lower()
+        self.memory = self._prepare_memory(memory)
+        self.memory_t = self.memory.t().contiguous() if self.knn_backend == "normalized_gemm" else None
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
+
+    def _prepare_memory(self, memory: torch.Tensor) -> torch.Tensor:
+        dtype_name = str(self.knn_cfg.get("memory_dtype", "fp32")).lower()
+        if self.knn_backend == "normalized_gemm" and dtype_name in {"fp16", "float16", "half"} and self.device.type == "cuda":
+            return memory.to(self.device, dtype=torch.float16)
+        return memory.to(self.device, dtype=torch.float32)
 
     def _profile_enabled(self, profile_timing: bool | None) -> bool:
         if profile_timing is not None:
@@ -127,34 +136,47 @@ class PatchCoreInferEngine:
                     stride_xy=tuple(scale["stride_xy"]),
                     scale_name=scale["name"],
                 )
+                tile_grays = [
+                    extract_tile(gray, tile, tile_wh, self.cfg.tiling.get("pad_mode", "reflect")) for tile in tiles
+                ]
+            if not tiles:
+                continue
+
             tile_maps: list[np.ndarray] = []
-            for tile in tiles:
-                with profiler.measure("tile_extract"):
-                    tile_gray = extract_tile(gray, tile, tile_wh, self.cfg.tiling.get("pad_mode", "reflect"))
+            max_batch_tiles = int(self.cfg.tiling.get("max_batch_tiles_per_scale") or len(tiles))
+            max_batch_tiles = max(1, max_batch_tiles)
+            for start in range(0, len(tiles), max_batch_tiles):
+                batch_grays = tile_grays[start : start + max_batch_tiles]
                 with profiler.measure("tensor_preprocess"):
-                    x = gray_to_tensor(tile_gray).to(self.device)
+                    x = batch_gray_to_tensor(batch_grays).to(self.device)
                 with profiler.measure("backbone"):
                     feats = self.backbone(x)
                 with profiler.measure("embedding"):
                     embeddings = make_patch_embeddings(
                         feats, normalize=self.cfg.model.get("normalize_embedding", True)
-                    ).squeeze(0)
+                    )
+                    batch_size, patch_count, embedding_dim = embeddings.shape
                 with profiler.measure("knn"):
-                    dist, _idx = knn_l2_scores(embeddings, self.memory, **self.cfg.patchcore["knn"])
-                    patch_scores = dist[:, 0]
+                    dist, _idx = knn_l2_scores(
+                        embeddings.reshape(batch_size * patch_count, embedding_dim),
+                        self.memory,
+                        memory_t=self.memory_t,
+                        **self.knn_cfg,
+                    )
+                    patch_scores = dist[:, 0].reshape(batch_size, patch_count)
                 with profiler.measure("tile_to_map"):
-                    amap_tile = patch_scores_to_anomaly_map(
-                        patch_scores,
-                        grid_hw=patch_grid_shape(feats),
-                        out_hw=(tile_wh[1], tile_wh[0]),
-                        gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
+                    tile_maps.extend(
+                        patch_scores_to_anomaly_maps(
+                            patch_scores,
+                            grid_hw=patch_grid_shape(feats),
+                            out_hw=(tile_wh[1], tile_wh[0]),
+                            gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
+                        )
                     )
-                tile_maps.append(amap_tile)
-            if tile_maps:
-                with profiler.measure("merge"):
-                    scale_maps.append(
-                        merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
-                    )
+            with profiler.measure("merge"):
+                scale_maps.append(
+                    merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
+                )
 
         with profiler.measure("merge"):
             if not scale_maps:
@@ -317,6 +339,7 @@ def infer_one_image(
     profile_timing: bool | None = None,
     profile_sync: bool = False,
     return_timing: bool = False,
+    crop_images: dict[str, np.ndarray] | None = None,
 ) -> list[dict] | tuple[list[dict], dict[str, float]]:
     image_path = Path(image_path).resolve()
     out_dir = Path(out_dir).resolve()
@@ -367,13 +390,21 @@ def infer_one_image(
     crop_profiler = StageProfiler(profile_enabled)
     for i, proposal in enumerate(proposals):
         padding = adaptive_padding_for_bbox(proposal.bbox_xyxy, proposal_cfg)
+        proposal_id = f"{image_id}_p{i:02d}"
         crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg" if outputs["save_crops"] else None
         mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png" if outputs["save_masks"] else None
         with crop_profiler.measure("crop_make_or_save"):
-            if crop_path is not None:
+            if crop_path is not None or crop_images is not None:
                 if rgb is None:
                     rgb = gray_to_rgb(gray)
-                crop_bbox_xyxy = save_proposal_crop(rgb, proposal.bbox_xyxy, crop_path, padding, clip_xyxy=roi_xyxy)
+                crop_bbox_xyxy = expand_bbox(proposal.bbox_xyxy, padding, (gray.shape[1], gray.shape[0]), clip_xyxy=roi_xyxy)
+                crop_arr = crop_rgb(rgb, crop_bbox_xyxy)
+                if crop_arr.size == 0:
+                    raise ValueError(f"Empty crop for proposal_id={proposal_id}, bbox={proposal.bbox_xyxy}")
+                if crop_path is not None:
+                    save_rgb(crop_path, crop_arr)
+                if crop_images is not None:
+                    crop_images[proposal_id] = crop_arr
             else:
                 crop_bbox_xyxy = expand_bbox(proposal.bbox_xyxy, padding, (gray.shape[1], gray.shape[0]), clip_xyxy=roi_xyxy)
             if mask_path is not None:

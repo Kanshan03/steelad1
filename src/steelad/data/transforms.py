@@ -27,5 +27,11 @@ def gray_to_tensor(gray: np.ndarray, normalize: bool = True) -> torch.Tensor:
 
 
 def batch_gray_to_tensor(grays: list[np.ndarray], normalize: bool = True) -> torch.Tensor:
-    tensors = [gray_to_tensor(gray, normalize=normalize).squeeze(0) for gray in grays]
-    return torch.stack(tensors, dim=0)
+    if not grays:
+        raise ValueError("grays must not be empty")
+    arr = np.stack([np.ascontiguousarray(gray) for gray in grays], axis=0)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected BxHxW grayscale batch, got {arr.shape}")
+    rgb = np.repeat(arr[:, None, :, :], 3, axis=1)
+    x = torch.from_numpy(np.ascontiguousarray(rgb)).float().div(255.0)
+    return normalize_tensor(x) if normalize else x

@@ -98,7 +98,9 @@ patchcore:
     save_path: "artifacts/memory_bank/memory_bank.pt"
   knn:
     k: 1
-    chunk_query: 8192
+    backend: "normalized_gemm"
+    memory_dtype: "fp16"
+    chunk_query: 32768
     chunk_memory: 65536
     distance: "l2"
   anomaly_map:
@@ -202,3 +204,6 @@ classifier_bridge:
   input_size: [224, 224]
   top_k: 5
   batch_size: 128
+  input_mode: "in_memory"
+  in_memory_jpeg_compat: true
+  in_memory_jpeg_quality: 95

@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from PIL import Image
 from steelad.utils.jsonl import read_jsonl, write_jsonl
 from steelad.utils.metadata import write_run_metadata
 from steelad.utils.profiling import StageProfiler, normalize_stage_timing_ms
+
+ImageInput = str | Path | Image.Image | np.ndarray
 
 
 @dataclass
@@ -87,6 +90,30 @@ def _checkpoint_state_dict(payload: Any) -> dict[str, torch.Tensor]:
     return out
 
 
+def _image_label(image: ImageInput) -> str:
+    if isinstance(image, (str, Path)):
+        return str(image)
+    return f"in_memory:{id(image)}"
+
+
+def _to_pil_rgb(image: ImageInput) -> Image.Image:
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    if isinstance(image, np.ndarray):
+        arr = np.asarray(image)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Expected HxWx3 RGB crop array, got {arr.shape}")
+        return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+    return Image.open(image).convert("RGB")
+
+
+def _jpeg_roundtrip_pil(image: Image.Image, quality: int = 95) -> Image.Image:
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=quality)
+    buffer.seek(0)
+    return Image.open(buffer).convert("RGB").copy()
+
+
 class _TimmCheckpointClassifier:
     def __init__(self, classifier_cfg: dict[str, Any], class_names_path: str | None):
         import timm
@@ -115,9 +142,9 @@ class _TimmCheckpointClassifier:
         if self.half_precision:
             self.model.half()
 
-    def _load_tensor(self, image: str | Path) -> torch.Tensor:
+    def _load_tensor(self, image: ImageInput) -> torch.Tensor:
         h, w = self.input_hw
-        img = Image.open(image).convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
+        img = _to_pil_rgb(image).resize((w, h), Image.Resampling.BILINEAR)
         arr_np = np.asarray(img, dtype=np.uint8)
         arr = torch.from_numpy(arr_np.copy()).permute(2, 0, 1).float().div(255.0).unsqueeze(0)
         x = (arr - self.mean) / self.std
@@ -132,7 +159,7 @@ class _TimmCheckpointClassifier:
     @torch.inference_mode()
     def predict_batch(
         self,
-        images: list[str | Path],
+        images: list[ImageInput],
         batch_size: int = 32,
         return_top_k: int | None = None,
     ) -> _BatchClassificationResult:
@@ -186,11 +213,11 @@ class _TimmCheckpointClassifier:
             try:
                 with profiler.measure("classifier_preprocess"):
                     tensor = self._load_tensor(image)
-                pending.append((str(image), tensor))
+                pending.append((_image_label(image), tensor))
                 if len(pending) >= batch_size:
                     flush()
             except Exception:
-                failed_images.append(str(image))
+                failed_images.append(_image_label(image))
         flush()
         return _BatchClassificationResult(
             results=results,
@@ -220,6 +247,7 @@ def classify_proposals_with_external_classifier(
     manifest_path: str | Path,
     output_path: str | Path,
     classifier_cfg: dict[str, Any],
+    crop_images: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     total_started = time.perf_counter()
     module_search_path = classifier_cfg.get("module_search_path")
@@ -232,8 +260,34 @@ def classify_proposals_with_external_classifier(
     classifier_cls = getattr(module, class_name)
 
     rows = list(read_jsonl(manifest_path))
-    crop_rows = [row for row in rows if not row.get("empty") and row.get("crop_path")]
-    crop_paths = [row["crop_path"] for row in crop_rows]
+    crop_images = crop_images or {}
+    requested_input_mode = str(classifier_cfg.get("input_mode", "file")).lower()
+    use_in_memory = requested_input_mode in {"in_memory", "memory", "auto"} and bool(crop_images)
+    crop_rows: list[dict[str, Any]] = []
+    crop_inputs: list[ImageInput] = []
+    crop_input_keys: list[str] = []
+    in_memory_crop_rows = 0
+    jpeg_compat = bool(classifier_cfg.get("in_memory_jpeg_compat", True))
+    jpeg_quality = int(classifier_cfg.get("in_memory_jpeg_quality", 95))
+    for row in rows:
+        if row.get("empty"):
+            continue
+        proposal_id = row.get("proposal_id")
+        if use_in_memory and proposal_id in crop_images:
+            crop_image = Image.fromarray(crop_images[str(proposal_id)], mode="RGB")
+            if jpeg_compat:
+                crop_image = _jpeg_roundtrip_pil(crop_image, quality=jpeg_quality)
+            crop_rows.append(row)
+            crop_inputs.append(crop_image)
+            crop_input_keys.append(str(proposal_id))
+            in_memory_crop_rows += 1
+            continue
+        crop_path = row.get("crop_path")
+        if crop_path:
+            crop_rows.append(row)
+            crop_inputs.append(crop_path)
+            crop_input_keys.append(str(crop_path))
+    crop_paths = [row["crop_path"] for row in crop_rows if row.get("crop_path")]
 
     class_names_path = _normalize_class_names_path(classifier_cfg.get("class_names_path"), output_path)
     init_kwargs = {
@@ -262,23 +316,48 @@ def classify_proposals_with_external_classifier(
             init_kwargs[key] = classifier_cfg[key]
 
     failed: set[str] = set()
-    result_iter = iter(())
+    failed_row_keys: set[str] = set()
+    result_by_row_key: dict[str, Any] = {}
     stage_timing_ms = normalize_stage_timing_ms(None)
     classifier_load_ms = 0.0
     predict_total_ms = 0.0
-    if crop_paths:
+    used_input_mode = "in_memory" if in_memory_crop_rows else "file"
+    fell_back_to_file = False
+    if crop_inputs:
         load_started = time.perf_counter()
         classifier = _create_classifier(module, classifier_cls, classifier_cfg, init_kwargs, class_names_path)
         classifier_load_ms = (time.perf_counter() - load_started) * 1000.0
         predict_started = time.perf_counter()
-        results = classifier.predict_batch(
-            images=crop_paths,
-            batch_size=classifier_cfg.get("batch_size", 32),
-            return_top_k=classifier_cfg.get("top_k", 5),
-        )
+        try:
+            results = classifier.predict_batch(
+                images=crop_inputs,
+                batch_size=classifier_cfg.get("batch_size", 32),
+                return_top_k=classifier_cfg.get("top_k", 5),
+            )
+        except Exception:
+            if not in_memory_crop_rows or len(crop_paths) != len(crop_rows):
+                raise
+            crop_inputs = [row["crop_path"] for row in crop_rows]
+            crop_input_keys = [str(row["crop_path"]) for row in crop_rows]
+            used_input_mode = "file"
+            fell_back_to_file = True
+            results = classifier.predict_batch(
+                images=crop_inputs,
+                batch_size=classifier_cfg.get("batch_size", 32),
+                return_top_k=classifier_cfg.get("top_k", 5),
+            )
         predict_total_ms = (time.perf_counter() - predict_started) * 1000.0
-        failed = set(getattr(results, "failed_images", []) or [])
+        failed = {str(item) for item in (getattr(results, "failed_images", []) or [])}
         result_iter = iter(getattr(results, "results", []) or [])
+        for row, input_key in zip(crop_rows, crop_input_keys, strict=True):
+            row_key = str(row.get("proposal_id") or row.get("crop_path"))
+            if input_key in failed or str(row.get("crop_path")) in failed:
+                failed_row_keys.add(row_key)
+                continue
+            try:
+                result_by_row_key[row_key] = next(result_iter)
+            except StopIteration:
+                break
         result_stage_timing = getattr(results, "stage_timing_ms", None)
         if result_stage_timing:
             stage_timing_ms = normalize_stage_timing_ms(result_stage_timing)
@@ -287,8 +366,8 @@ def classify_proposals_with_external_classifier(
 
     out: list[dict] = []
     for row in rows:
-        crop_path = row.get("crop_path")
-        if row.get("empty") or not crop_path:
+        row_key = str(row.get("proposal_id") or row.get("crop_path"))
+        if row.get("empty") or row_key not in result_by_row_key and row_key not in failed_row_keys:
             row.update(
                 {
                     "classifier_class_id": None,
@@ -300,7 +379,7 @@ def classify_proposals_with_external_classifier(
             )
             out.append(row)
             continue
-        if crop_path in failed:
+        if row_key in failed_row_keys:
             row.update(
                 {
                     "classifier_class_id": None,
@@ -312,9 +391,8 @@ def classify_proposals_with_external_classifier(
             )
             out.append(row)
             continue
-        try:
-            result = next(result_iter)
-        except StopIteration:
+        result = result_by_row_key.get(row_key)
+        if result is None:
             row.update({"classifier_error": "missing_classifier_result"})
             out.append(row)
             continue
@@ -341,12 +419,18 @@ def classify_proposals_with_external_classifier(
             "output_path": str(output_path),
             "input_rows": len(rows),
             "crop_rows": len(crop_rows),
+            "in_memory_crop_rows": in_memory_crop_rows,
             "failed_images": sorted(failed),
             "classifier_model_path": classifier_cfg.get("model_path"),
             "classifier_model_architecture": classifier_cfg.get("model_architecture"),
             "classifier_factory": classifier_cfg.get("factory"),
             "allow_timm_fallback": classifier_cfg.get("allow_timm_fallback", False),
             "batch_size": int(classifier_cfg.get("batch_size", 32)),
+            "input_mode_requested": requested_input_mode,
+            "input_mode_used": used_input_mode,
+            "fell_back_to_file": fell_back_to_file,
+            "in_memory_jpeg_compat": jpeg_compat,
+            "in_memory_jpeg_quality": jpeg_quality,
             "classifier_load_ms": classifier_load_ms,
             "classifier_predict_ms": predict_total_ms,
             "stage_timing_ms": stage_timing_ms,
@@ -355,8 +439,14 @@ def classify_proposals_with_external_classifier(
     return {
         "input_rows": len(rows),
         "crop_rows": len(crop_rows),
+        "in_memory_crop_rows": in_memory_crop_rows,
         "failed_images": sorted(failed),
         "batch_size": int(classifier_cfg.get("batch_size", 32)),
+        "input_mode_requested": requested_input_mode,
+        "input_mode_used": used_input_mode,
+        "fell_back_to_file": fell_back_to_file,
+        "in_memory_jpeg_compat": jpeg_compat,
+        "in_memory_jpeg_quality": jpeg_quality,
         "classifier_load_ms": classifier_load_ms,
         "classifier_predict_ms": predict_total_ms,
         "total_ms": (time.perf_counter() - total_started) * 1000.0,

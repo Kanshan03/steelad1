@@ -1,3 +1,6 @@
 patchcore:
   knn:
     k: 9
+    backend: "cdist"
+    memory_dtype: "fp32"
+    chunk_query: 8192

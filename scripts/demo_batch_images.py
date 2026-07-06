@@ -122,6 +122,7 @@ def main() -> None:
     infer_started = time.perf_counter()
     rows: list[dict] = []
     per_image: list[dict] = []
+    crop_images = {}
     candidate_stage_total = normalize_stage_timing_ms(None)
     for index, image_path in enumerate(image_paths, start=1):
         image_started = time.perf_counter()
@@ -133,6 +134,7 @@ def main() -> None:
             profile_timing=True,
             profile_sync=False,
             return_timing=True,
+            crop_images=crop_images,
         )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -182,7 +184,12 @@ def main() -> None:
     classified_manifest_path = out_dir / "classified_proposals.jsonl"
     classifier_cfg = dict(cfg.classifier_bridge)
     classifier_cfg.update(load_yaml_dict(Path(args.classifier_config)))
-    classifier_stats = classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
+    classifier_stats = classify_proposals_with_external_classifier(
+        manifest_path,
+        classified_manifest_path,
+        classifier_cfg,
+        crop_images=crop_images,
+    )
     classifier_seconds = time.perf_counter() - classifier_started
     done_line("缺陷分类", classifier_seconds)
 
@@ -252,6 +259,7 @@ def main() -> None:
         "candidate_stage_timing_ms_total": candidate_stage_total,
         "candidate_stage_timing_ms_mean": divide_stage_timing_ms(candidate_stage_total, len(image_paths)),
         "classifier_stats": classifier_stats,
+        "in_memory_crop_count": len(crop_images),
         "stage_timing_ms_total": stage_timing_total,
         "stage_timing_ms_mean_per_image": divide_stage_timing_ms(stage_timing_total, len(image_paths)),
         "outputs": outputs,
