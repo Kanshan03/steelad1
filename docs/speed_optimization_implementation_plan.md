@@ -51,7 +51,120 @@ ROI 检测
 - P0 不改变分类结果 schema。
 - P0 不删除 review/demo 展示能力，只新增 online/no-save 快路径。
 
-## 3. 瓶颈排序
+## 3. 分支、Goal 和优化日志策略
+
+### 分支策略
+
+当前已建立两个安全点：
+
+```text
+main
+└─ speed-optimization-prep   # 文档、demo、benchmark 工具基线
+   └─ speed-optimization-p0  # 当前 P0 优化工作分支
+```
+
+后续阶段按顺序推进：
+
+```text
+speed-optimization-p0  # 只做 P0
+└─ speed-optimization-p1  # P0 验收通过后创建，只做 P1
+   └─ speed-optimization-p2  # P1 验收通过后创建，只做 P2
+```
+
+禁止在同一分支混做多个阶段。每个阶段通过验收并提交后，再从该阶段分支创建下一阶段分支。
+
+### 可直接使用的 Goal
+
+P0 goal：
+
+```text
+/goal 按照 docs/speed_optimization_implementation_plan.md 实施 P0 阶段优化，只做 P0，不做 P1/P2。要求完成 online/no-save、重复读图消除、KNN k=1、stage profiling、分类 batch size sweep，并跑 benchmark_fps.ps1 和 demo_leader_batch.ps1 做 before/after 对比。
+```
+
+P1 goal：
+
+```text
+/goal 按照 docs/speed_optimization_implementation_plan.md 实施 P1 阶段优化，基于 P0 结果做 FP16 normalized GEMM KNN、tile batch、anomaly map batch interpolate 和 in-memory 分类。不做 TensorRT/INT8。要求保留 cdist/file-crop fallback，并跑固定 benchmark/demo 回归。
+```
+
+P2 goal：
+
+```text
+/goal 按照 docs/speed_optimization_implementation_plan.md 实施 P2 阶段优化，基于 P1 结果推进 ONNX/TensorRT FP16、classifier INT8 PTQ、可选 backbone INT8 和 memory bank 压缩 sweep。要求记录校准数据、engine 元数据、召回回归和分类一致性。
+```
+
+### 每次优化必须落日志
+
+每个优化提交前，必须在 `docs/speed_optimization_logs/` 下新增或更新一份日志。日志文件命名：
+
+```text
+docs/speed_optimization_logs/YYYYMMDD_<stage>_<short_topic>.md
+```
+
+示例：
+
+```text
+docs/speed_optimization_logs/20260706_p0_no_save_and_k1.md
+docs/speed_optimization_logs/20260707_p1_fp16_gemm_knn.md
+```
+
+日志必须包含：
+
+```markdown
+# <stage> <short topic>
+
+## Summary
+
+- 做了什么：
+- 没做什么：
+- 影响范围：
+
+## Code Changes
+
+- 主要文件：
+- 新增配置/CLI：
+- 兼容/回退路径：
+
+## Benchmarks
+
+### Before
+
+- 分支/commit：
+- benchmark 命令：
+- 关键耗时：
+- 7 图候选数：
+- 分类耗时：
+
+### After
+
+- 分支/commit：
+- benchmark 命令：
+- 关键耗时：
+- 7 图候选数：
+- 分类耗时：
+
+## Recall / Output Check
+
+- proposal_count 变化：
+- top score 分布：
+- 关键 overlay 抽查：
+- 分类 top-1/top-3 一致性：
+
+## Risks
+
+- 召回风险：
+- 误检风险：
+- 工程风险：
+
+## Next
+
+- 下一步：
+- 阻塞项：
+```
+
+若某次优化没有日志，不允许提交为阶段完成。日志和代码变更可以同一个 commit，也可以先提交代码再追加日志 commit，但阶段验收时日志必须齐全。
+
+## 4. 瓶颈排序
 
 按当前代码和性能结果，瓶颈优先级如下。
 
@@ -76,7 +189,7 @@ ROI 检测
 7. **重复读图和同步点**
    `infer_one_image()` 和 `infer_image_map()` 对同一图片重复读取。demo/benchmark 中部分同步点用于计时合理，但不适合吞吐路径。
 
-## 4. P0：1 天内低风险加速和精确 profiling
+## 5. P0：1 天内低风险加速和精确 profiling
 
 目标：不改变算法语义，先去掉明显浪费，拿到真实 stage timing，并把 demo/review 与 online 推理口径分开。
 
@@ -207,7 +320,7 @@ draw_outputs_ms
 
 P0 不追求极限速度，核心是去掉明显写盘/重复读图/k=9 浪费，并获得可靠 profiling。
 
-## 5. P1：1 周内 FP16/GEMM KNN、tile batch、in-memory 分类
+## 6. P1：1 周内 FP16/GEMM KNN、tile batch、in-memory 分类
 
 目标：仍在 PyTorch/Windows/CUDA 主环境内完成结构性加速，不强依赖 TensorRT 环境。
 
@@ -289,7 +402,7 @@ patchcore:
 
 如果 P1 后候选阶段仍高于 `300ms/张`，必须依据 stage timing 决定是否进入 TensorRT backbone 或 memory bank 压缩。
 
-## 6. P2：TensorRT/ONNX/INT8 量化和 memory 压缩
+## 7. P2：TensorRT/ONNX/INT8 量化和 memory 压缩
 
 目标：基于 P0/P1 profiling 结果，对收益最高的部分做工程化量化。
 
@@ -385,7 +498,7 @@ top score distribution
 
 更低耗时需要接受召回、候选数、双尺度策略或 embedding 维度的取舍。
 
-## 7. 代码改造点
+## 8. 代码改造点
 
 ### 推理主链路
 
@@ -433,7 +546,7 @@ top score distribution
 - 分清 online benchmark 和 review/demo 输出。
 - 固定 7 图 batch demo 作为回归入口。
 
-## 8. 性能验证方法
+## 9. 性能验证方法
 
 每个优化 PR 必须至少运行：
 
@@ -462,7 +575,9 @@ powershell -ExecutionPolicy Bypass -File scripts\demo_leader_batch.ps1 -NoOpenRe
 
 性能结果写入对应 run JSON，并在 PR 描述中列出 before/after。
 
-## 9. 召回与分类一致性回归
+每次运行后，还必须把关键 before/after 摘要写入 `docs/speed_optimization_logs/` 对应日志，避免后续无法追踪优化历史。
+
+## 10. 召回与分类一致性回归
 
 候选生成改动必须比较：
 
@@ -486,7 +601,7 @@ powershell -ExecutionPolicy Bypass -File scripts\demo_leader_batch.ps1 -NoOpenRe
 - 如果分类类别轻微变化但 background / non-background 一致，进入人工抽查。
 - 如果关键缺陷漏候选，必须回退对应优化。
 
-## 10. 风险与回滚策略
+## 11. 风险与回滚策略
 
 ### 召回风险
 
