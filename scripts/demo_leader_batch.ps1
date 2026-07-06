@@ -1,5 +1,7 @@
 param(
     [string]$PythonExe = "C:\Users\kans\.conda\envs\steelad-cu130\python.exe",
+    [ValidateSet("", "review", "online")]
+    [string]$RuntimeMode = "",
     [switch]$NoOpenResult,
     [switch]$KeepExtraOutputs
 )
@@ -18,6 +20,9 @@ if (-not $NoOpenResult) {
 }
 if ($KeepExtraOutputs) {
     $Arguments += "-KeepExtraOutputs"
+}
+if (-not [string]::IsNullOrWhiteSpace($RuntimeMode)) {
+    $Arguments += @("-RuntimeMode", $RuntimeMode)
 }
 
 powershell @Arguments

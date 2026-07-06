@@ -19,6 +19,13 @@ from steelad.postprocess.proposals import (
     dark_blob_supplement_proposals,
     proposals_from_anomaly_map,
 )
+from steelad.utils.profiling import (
+    STAGE_TIMING_KEYS,
+    StageProfiler,
+    empty_stage_timing_ms,
+    merge_stage_timings_ms,
+    normalize_stage_timing_ms,
+)
 
 
 def _sync() -> None:
@@ -51,6 +58,29 @@ def _stats(seconds: list[float]) -> dict[str, float]:
     }
 
 
+def _stage_stats(samples: list[dict[str, float]]) -> dict[str, dict[str, float]]:
+    out: dict[str, dict[str, float]] = {}
+    for key in STAGE_TIMING_KEYS:
+        values = [float(sample.get(key, 0.0)) for sample in samples]
+        out[key] = {
+            "mean_ms": statistics.fmean(values) if values else 0.0,
+            "min_ms": min(values) if values else 0.0,
+            "max_ms": max(values) if values else 0.0,
+            "p50_ms": _percentile(values, 0.50),
+            "p95_ms": _percentile(values, 0.95),
+        }
+    return out
+
+
+def _stage_mean(samples: list[dict[str, float]]) -> dict[str, float]:
+    if not samples:
+        return empty_stage_timing_ms()
+    out = empty_stage_timing_ms()
+    for key in STAGE_TIMING_KEYS:
+        out[key] = statistics.fmean(float(sample.get(key, 0.0)) for sample in samples)
+    return out
+
+
 def _time_call(fn) -> tuple[float, Any]:
     _sync()
     started = time.perf_counter()
@@ -59,13 +89,16 @@ def _time_call(fn) -> tuple[float, Any]:
     return time.perf_counter() - started, result
 
 
-def _proposal_postprocess(cfg, gray, amap, roi_xyxy: list[int]) -> int:
+def _proposal_postprocess(cfg, gray, amap, roi_xyxy: list[int], profile_timing: bool = False) -> tuple[int, dict[str, float]]:
     roi = ValidROI(*roi_xyxy)
-    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
-    dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+    profiler = StageProfiler(profile_timing)
+    with profiler.measure("proposal_cc"):
+        proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
+    with profiler.measure("dark_blob"):
+        dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
     if dark_blob_proposals:
         proposals = combine_with_supplement_proposals(proposals, dark_blob_proposals, cfg.postprocess)
-    return len(proposals)
+    return len(proposals), profiler.snapshot_ms()
 
 
 def main() -> None:
@@ -77,6 +110,7 @@ def main() -> None:
     parser.add_argument("--image", default="data/raw_unlabeled/1002.jpg")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=30)
+    parser.add_argument("--stage-profile-repeats", type=int, default=3)
     parser.add_argument("--output", default="runs/demo_1002_fps/benchmark_fps.json")
     parser.add_argument("--quiet", action="store_true", help="Only print the concise FPS summary.")
     args = parser.parse_args()
@@ -109,8 +143,30 @@ def main() -> None:
     post_times: list[float] = []
     proposal_count = 0
     for _ in range(args.repeats):
-        elapsed, proposal_count = _time_call(lambda: _proposal_postprocess(cfg, gray, last_amap, last_roi_xyxy))
+        elapsed, result = _time_call(lambda: _proposal_postprocess(cfg, gray, last_amap, last_roi_xyxy))
+        proposal_count, _timing = result
         post_times.append(elapsed)
+
+    profile_repeats = max(1, int(args.stage_profile_repeats))
+    profile_repeats = min(profile_repeats, max(args.repeats, 1))
+    map_stage_samples: list[dict[str, float]] = []
+    post_stage_samples: list[dict[str, float]] = []
+    for _ in range(profile_repeats):
+        _elapsed, result = _time_call(
+            lambda: engine.infer_image_map(image_path, profile_timing=True, profile_sync=True, return_timing=True)
+        )
+        last_amap, last_roi_xyxy, map_timing = result
+        map_stage_samples.append(normalize_stage_timing_ms(map_timing))
+        _elapsed, result = _time_call(
+            lambda: _proposal_postprocess(cfg, gray, last_amap, last_roi_xyxy, profile_timing=True)
+        )
+        proposal_count, post_timing = result
+        post_stage_samples.append(normalize_stage_timing_ms(post_timing))
+
+    stage_samples = [
+        merge_stage_timings_ms(map_timing, post_timing)
+        for map_timing, post_timing in zip(map_stage_samples, post_stage_samples, strict=True)
+    ]
 
     map_stats = _stats(map_times)
     post_stats = _stats(post_times)
@@ -135,6 +191,9 @@ def main() -> None:
             "mean_ms": candidate_mean_s * 1000.0,
             "fps": candidate_fps,
         },
+        "stage_profile_repeats": profile_repeats,
+        "stage_timing_ms": _stage_mean(stage_samples),
+        "stage_timing_stats": _stage_stats(stage_samples),
         "notes": {
             "core_anomaly_map": "Model is already loaded. Includes image read, ROI detection, tiling, backbone, KNN, and anomaly map fusion.",
             "proposal_postprocess": "Runs proposal extraction on the last anomaly map. Excludes file writing, crop saving, mask saving, classifier, and box drawing.",

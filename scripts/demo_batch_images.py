@@ -6,6 +6,12 @@ import shutil
 import time
 from pathlib import Path
 
+from steelad.utils.profiling import (
+    divide_stage_timing_ms,
+    merge_stage_timings_ms,
+    normalize_stage_timing_ms,
+)
+
 
 def _remove_child(run_dir: Path, child: str) -> None:
     target = (run_dir / child).resolve()
@@ -59,6 +65,7 @@ def main() -> None:
     parser.add_argument("--keep-extra-outputs", action="store_true")
     parser.add_argument("--hide-timing", action="store_true")
     parser.add_argument("--show-key-timing", action="store_true")
+    parser.add_argument("--runtime-mode", choices=["review", "online"], default=None)
     args = parser.parse_args()
 
     script_started = time.perf_counter()
@@ -90,6 +97,8 @@ def main() -> None:
     from steelad.utils.metadata import file_sha256, write_run_metadata
 
     cfg = load_config(Path(args.config), Path(args.profile))
+    if args.runtime_mode is not None:
+        cfg.runtime["mode"] = args.runtime_mode
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     if torch.cuda.is_available():
@@ -113,20 +122,31 @@ def main() -> None:
     infer_started = time.perf_counter()
     rows: list[dict] = []
     per_image: list[dict] = []
+    candidate_stage_total = normalize_stage_timing_ms(None)
     for index, image_path in enumerate(image_paths, start=1):
         image_started = time.perf_counter()
-        image_rows = infer_one_image(cfg, engine, image_path, out_dir)
+        image_rows, image_stage_timing = infer_one_image(
+            cfg,
+            engine,
+            image_path,
+            out_dir,
+            profile_timing=True,
+            profile_sync=False,
+            return_timing=True,
+        )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         image_seconds = time.perf_counter() - image_started
         image_proposals = sum(1 for row in image_rows if not row.get("empty"))
         rows.extend(image_rows)
+        candidate_stage_total = merge_stage_timings_ms(candidate_stage_total, image_stage_timing)
         per_image.append(
             {
                 "image_id": image_path.stem,
                 "image": str(image_path),
                 "proposal_count": image_proposals,
                 "infer_seconds": round(image_seconds, 3),
+                "stage_timing_ms": image_stage_timing,
             }
         )
         if not args.hide_timing:
@@ -162,30 +182,39 @@ def main() -> None:
     classified_manifest_path = out_dir / "classified_proposals.jsonl"
     classifier_cfg = dict(cfg.classifier_bridge)
     classifier_cfg.update(load_yaml_dict(Path(args.classifier_config)))
-    classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
+    classifier_stats = classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
     classifier_seconds = time.perf_counter() - classifier_started
     done_line("缺陷分类", classifier_seconds)
 
-    print("[展示图] 生成 boxed_overlays 和 localization_boxes_raw...")
-    draw_started = time.perf_counter()
-    draw_manifest_boxes(
-        classified_manifest_path,
-        out_dir / "boxed_overlays",
-        include_background=True,
-        use_expanded_bbox=True,
-        clip_to_roi=True,
-        draw_roi=True,
+    if str(cfg.runtime.get("mode", "review")).lower() == "online":
+        draw_seconds = 0.0
+    else:
+        print("[展示图] 生成 boxed_overlays 和 localization_boxes_raw...")
+        draw_started = time.perf_counter()
+        draw_manifest_boxes(
+            classified_manifest_path,
+            out_dir / "boxed_overlays",
+            include_background=True,
+            use_expanded_bbox=True,
+            clip_to_roi=True,
+            draw_roi=True,
+        )
+        draw_manifest_boxes(
+            manifest_path,
+            out_dir / "localization_boxes_raw",
+            include_background=True,
+            use_expanded_bbox=False,
+            clip_to_roi=True,
+            draw_roi=True,
+        )
+        draw_seconds = time.perf_counter() - draw_started
+        done_line("展示图", draw_seconds)
+    draw_stage_timing = normalize_stage_timing_ms({"draw_outputs_ms": draw_seconds * 1000.0})
+    stage_timing_total = merge_stage_timings_ms(
+        candidate_stage_total,
+        classifier_stats.get("stage_timing_ms"),
+        draw_stage_timing,
     )
-    draw_manifest_boxes(
-        manifest_path,
-        out_dir / "localization_boxes_raw",
-        include_background=True,
-        use_expanded_bbox=False,
-        clip_to_roi=True,
-        draw_roi=True,
-    )
-    draw_seconds = time.perf_counter() - draw_started
-    done_line("展示图", draw_seconds)
 
     if not args.keep_extra_outputs:
         for child in [
@@ -199,11 +228,12 @@ def main() -> None:
             _remove_child(out_dir, child)
 
     total_seconds = time.perf_counter() - script_started
+    review_outputs_enabled = str(cfg.runtime.get("mode", "review")).lower() != "online"
     outputs = {
         "proposals": str(manifest_path),
         "classified_proposals": str(classified_manifest_path),
-        "boxed_overlays_dir": str(out_dir / "boxed_overlays"),
-        "localization_overlays_dir": str(out_dir / "localization_boxes_raw"),
+        "boxed_overlays_dir": str(out_dir / "boxed_overlays") if review_outputs_enabled else None,
+        "localization_overlays_dir": str(out_dir / "localization_boxes_raw") if review_outputs_enabled else None,
         "heatmaps_dir": str(out_dir / "heatmaps"),
         "crops_dir": str(out_dir / "crops"),
     }
@@ -219,6 +249,11 @@ def main() -> None:
         "draw_outputs_seconds": round(draw_seconds, 3),
         "total_script_seconds": round(total_seconds, 3),
         "per_image": per_image,
+        "candidate_stage_timing_ms_total": candidate_stage_total,
+        "candidate_stage_timing_ms_mean": divide_stage_timing_ms(candidate_stage_total, len(image_paths)),
+        "classifier_stats": classifier_stats,
+        "stage_timing_ms_total": stage_timing_total,
+        "stage_timing_ms_mean_per_image": divide_stage_timing_ms(stage_timing_total, len(image_paths)),
         "outputs": outputs,
     }
     summary_path = out_dir / "batch_summary.json"

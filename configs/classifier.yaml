@@ -10,5 +10,5 @@ num_classes: null
 input_size: [224, 224]
 device: "cuda"
 top_k: 5
-batch_size: 32
+batch_size: 128
 half_precision: true

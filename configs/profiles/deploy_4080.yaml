@@ -1,5 +1,13 @@
 hardware:
   num_workers: 4
+runtime:
+  mode: "online"
+  profile_timing: false
+  outputs:
+    save_crops: false
+    save_masks: false
+    save_heatmaps: false
+    save_overlay: false
 patchcore:
   knn:
     chunk_query: 4096
@@ -7,3 +15,8 @@ patchcore:
 postprocess:
   proposal:
     max_proposals_per_image: 3
+  outputs:
+    save_crops: false
+    save_masks: false
+    save_heatmaps: false
+    save_overlay: false

@@ -1,0 +1,3 @@
+patchcore:
+  knn:
+    k: 9

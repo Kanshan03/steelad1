@@ -37,6 +37,7 @@ class DataConfig(BaseModel):
 class Config(BaseModel):
     project: ProjectConfig
     hardware: HardwareConfig
+    runtime: dict[str, Any] = Field(default_factory=lambda: {"mode": "review", "profile_timing": False})
     data: DataConfig
     roi: dict[str, Any]
     tiling: dict[str, Any]

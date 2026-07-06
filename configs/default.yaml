@@ -12,6 +12,10 @@ hardware:
   prefetch_factor: 2
   pin_memory: true
 
+runtime:
+  mode: "review"
+  profile_timing: false
+
 data:
   normal_clean_dir: "D:/desktop/steelad/data/normal_clean"
   raw_unlabeled_dir: "D:/desktop/steelad/data/raw_unlabeled"
@@ -93,7 +97,7 @@ patchcore:
     max_memory_vectors: 250000
     save_path: "artifacts/memory_bank/memory_bank.pt"
   knn:
-    k: 9
+    k: 1
     chunk_query: 8192
     chunk_memory: 65536
     distance: "l2"
@@ -197,4 +201,4 @@ classifier_bridge:
   device: "cuda"
   input_size: [224, 224]
   top_k: 5
-  batch_size: 32
+  batch_size: 128

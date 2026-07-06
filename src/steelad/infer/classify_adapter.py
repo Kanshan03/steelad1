@@ -13,6 +13,7 @@ from PIL import Image
 
 from steelad.utils.jsonl import read_jsonl, write_jsonl
 from steelad.utils.metadata import write_run_metadata
+from steelad.utils.profiling import StageProfiler, normalize_stage_timing_ms
 
 
 @dataclass
@@ -30,6 +31,7 @@ class _BatchClassificationResult:
     total_images: int
     failed_images: list[str]
     total_time_ms: float
+    stage_timing_ms: dict[str, float] | None = None
 
 
 def _normalize_class_names_path(path: str | Path | None, output_path: str | Path) -> str | None:
@@ -123,6 +125,10 @@ class _TimmCheckpointClassifier:
             x = x.half()
         return x
 
+    def _sync(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
     @torch.inference_mode()
     def predict_batch(
         self,
@@ -135,41 +141,52 @@ class _TimmCheckpointClassifier:
         results: list[_ClassificationResult] = []
         failed_images: list[str] = []
         pending: list[tuple[str, torch.Tensor]] = []
+        profiler = StageProfiler(True)
 
         def flush() -> None:
             if not pending:
                 return
             batch_paths = [item[0] for item in pending]
-            batch = torch.cat([item[1] for item in pending], dim=0).to(self.device, non_blocking=True)
+            with profiler.measure("classifier_preprocess"):
+                batch = torch.cat([item[1] for item in pending], dim=0).to(self.device, non_blocking=True)
+            self._sync()
             batch_started = time.perf_counter()
             logits = self.model(batch)
-            probs = torch.softmax(logits.float(), dim=1)
-            values, indices = torch.topk(probs, k=top_k, dim=1)
-            elapsed_ms = (time.perf_counter() - batch_started) * 1000.0 / max(len(batch_paths), 1)
-            for row_values, row_indices in zip(values.cpu(), indices.cpu(), strict=True):
-                top_rows = [
-                    {
-                        "class_id": int(idx),
-                        "class_name": self.class_names[int(idx)],
-                        "confidence": float(conf),
-                    }
-                    for conf, idx in zip(row_values.tolist(), row_indices.tolist(), strict=True)
-                ]
-                best = top_rows[0]
-                results.append(
-                    _ClassificationResult(
-                        class_id=best["class_id"],
-                        class_name=best["class_name"],
-                        confidence=best["confidence"],
-                        top_k_results=top_rows,
-                        inference_time_ms=elapsed_ms,
+            self._sync()
+            model_elapsed_ms = (time.perf_counter() - batch_started) * 1000.0
+            profiler.add_ms("classifier_model", model_elapsed_ms)
+            elapsed_ms = model_elapsed_ms / max(len(batch_paths), 1)
+            with profiler.measure("classifier_post"):
+                probs = torch.softmax(logits.float(), dim=1)
+                values, indices = torch.topk(probs, k=top_k, dim=1)
+                values_cpu = values.cpu()
+                indices_cpu = indices.cpu()
+                for row_values, row_indices in zip(values_cpu, indices_cpu, strict=True):
+                    top_rows = [
+                        {
+                            "class_id": int(idx),
+                            "class_name": self.class_names[int(idx)],
+                            "confidence": float(conf),
+                        }
+                        for conf, idx in zip(row_values.tolist(), row_indices.tolist(), strict=True)
+                    ]
+                    best = top_rows[0]
+                    results.append(
+                        _ClassificationResult(
+                            class_id=best["class_id"],
+                            class_name=best["class_name"],
+                            confidence=best["confidence"],
+                            top_k_results=top_rows,
+                            inference_time_ms=elapsed_ms,
+                        )
                     )
-                )
             pending.clear()
 
         for image in images:
             try:
-                pending.append((str(image), self._load_tensor(image)))
+                with profiler.measure("classifier_preprocess"):
+                    tensor = self._load_tensor(image)
+                pending.append((str(image), tensor))
                 if len(pending) >= batch_size:
                     flush()
             except Exception:
@@ -180,6 +197,7 @@ class _TimmCheckpointClassifier:
             total_images=len(images),
             failed_images=failed_images,
             total_time_ms=(time.perf_counter() - started) * 1000.0,
+            stage_timing_ms=profiler.snapshot_ms(),
         )
 
 
@@ -202,7 +220,8 @@ def classify_proposals_with_external_classifier(
     manifest_path: str | Path,
     output_path: str | Path,
     classifier_cfg: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
+    total_started = time.perf_counter()
     module_search_path = classifier_cfg.get("module_search_path")
     if module_search_path:
         sys.path.insert(0, str(module_search_path))
@@ -244,15 +263,27 @@ def classify_proposals_with_external_classifier(
 
     failed: set[str] = set()
     result_iter = iter(())
+    stage_timing_ms = normalize_stage_timing_ms(None)
+    classifier_load_ms = 0.0
+    predict_total_ms = 0.0
     if crop_paths:
+        load_started = time.perf_counter()
         classifier = _create_classifier(module, classifier_cls, classifier_cfg, init_kwargs, class_names_path)
+        classifier_load_ms = (time.perf_counter() - load_started) * 1000.0
+        predict_started = time.perf_counter()
         results = classifier.predict_batch(
             images=crop_paths,
             batch_size=classifier_cfg.get("batch_size", 32),
             return_top_k=classifier_cfg.get("top_k", 5),
         )
+        predict_total_ms = (time.perf_counter() - predict_started) * 1000.0
         failed = set(getattr(results, "failed_images", []) or [])
         result_iter = iter(getattr(results, "results", []) or [])
+        result_stage_timing = getattr(results, "stage_timing_ms", None)
+        if result_stage_timing:
+            stage_timing_ms = normalize_stage_timing_ms(result_stage_timing)
+        else:
+            stage_timing_ms["classifier_model_ms"] = predict_total_ms
 
     out: list[dict] = []
     for row in rows:
@@ -315,5 +346,19 @@ def classify_proposals_with_external_classifier(
             "classifier_model_architecture": classifier_cfg.get("model_architecture"),
             "classifier_factory": classifier_cfg.get("factory"),
             "allow_timm_fallback": classifier_cfg.get("allow_timm_fallback", False),
+            "batch_size": int(classifier_cfg.get("batch_size", 32)),
+            "classifier_load_ms": classifier_load_ms,
+            "classifier_predict_ms": predict_total_ms,
+            "stage_timing_ms": stage_timing_ms,
         },
     )
+    return {
+        "input_rows": len(rows),
+        "crop_rows": len(crop_rows),
+        "failed_images": sorted(failed),
+        "batch_size": int(classifier_cfg.get("batch_size", 32)),
+        "classifier_load_ms": classifier_load_ms,
+        "classifier_predict_ms": predict_total_ms,
+        "total_ms": (time.perf_counter() - total_started) * 1000.0,
+        "stage_timing_ms": stage_timing_ms,
+    }

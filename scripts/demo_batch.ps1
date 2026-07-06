@@ -5,6 +5,8 @@ param(
     [string]$InputDir = "data/raw_unlabeled",
     [string]$OutDir = "",
     [int]$Warmup = 1,
+    [ValidateSet("", "review", "online")]
+    [string]$RuntimeMode = "",
     [switch]$OpenResult,
     [switch]$KeepExtraOutputs
 )
@@ -72,6 +74,9 @@ foreach ($ImagePath in $ImagePaths) {
 }
 if ($KeepExtraOutputs) {
     $Arguments += "--keep-extra-outputs"
+}
+if (-not [string]::IsNullOrWhiteSpace($RuntimeMode)) {
+    $Arguments += @("--runtime-mode", $RuntimeMode)
 }
 
 & $PythonExe @Arguments

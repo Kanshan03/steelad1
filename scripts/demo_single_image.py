@@ -6,6 +6,8 @@ import shutil
 import time
 from pathlib import Path
 
+from steelad.utils.profiling import merge_stage_timings_ms, normalize_stage_timing_ms
+
 
 def _remove_child(run_dir: Path, child: str) -> None:
     target = (run_dir / child).resolve()
@@ -39,6 +41,7 @@ def main() -> None:
         action="store_true",
         help="When timing is hidden, still print candidate inference and classifier timings.",
     )
+    parser.add_argument("--runtime-mode", choices=["review", "online"], default=None)
     args = parser.parse_args()
 
     script_started = time.perf_counter()
@@ -71,6 +74,8 @@ def main() -> None:
     from steelad.utils.metadata import file_sha256, write_run_metadata
 
     cfg = load_config(Path(args.config), Path(args.profile))
+    if args.runtime_mode is not None:
+        cfg.runtime["mode"] = args.runtime_mode
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     if torch.cuda.is_available():
@@ -93,7 +98,15 @@ def main() -> None:
 
     print("[候选推理] 运行单图推理并生成 heatmap/crops/json...")
     infer_started = time.perf_counter()
-    rows = infer_one_image(cfg, engine, image_path, out_dir)
+    rows, infer_stage_timing = infer_one_image(
+        cfg,
+        engine,
+        image_path,
+        out_dir,
+        profile_timing=True,
+        profile_sync=False,
+        return_timing=True,
+    )
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     manifest_path = out_dir / "proposals.jsonl"
@@ -140,31 +153,41 @@ def main() -> None:
         classifier_started = time.perf_counter()
         classifier_cfg = dict(cfg.classifier_bridge)
         classifier_cfg.update(load_yaml_dict(Path(args.classifier_config)))
-        classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
+        classifier_stats = classify_proposals_with_external_classifier(manifest_path, classified_manifest_path, classifier_cfg)
         classifier_seconds = time.perf_counter() - classifier_started
         box_manifest = classified_manifest_path
         done_line("缺陷分类", classifier_seconds)
+    else:
+        classifier_stats = {"stage_timing_ms": normalize_stage_timing_ms(None)}
 
-    print("[展示图] 生成 boxed_overlays 和 localization_boxes_raw...")
-    draw_started = time.perf_counter()
-    draw_manifest_boxes(
-        box_manifest,
-        out_dir / "boxed_overlays",
-        include_background=True,
-        use_expanded_bbox=True,
-        clip_to_roi=True,
-        draw_roi=True,
+    if str(cfg.runtime.get("mode", "review")).lower() == "online":
+        draw_seconds = 0.0
+    else:
+        print("[展示图] 生成 boxed_overlays 和 localization_boxes_raw...")
+        draw_started = time.perf_counter()
+        draw_manifest_boxes(
+            box_manifest,
+            out_dir / "boxed_overlays",
+            include_background=True,
+            use_expanded_bbox=True,
+            clip_to_roi=True,
+            draw_roi=True,
+        )
+        draw_manifest_boxes(
+            manifest_path,
+            out_dir / "localization_boxes_raw",
+            include_background=True,
+            use_expanded_bbox=False,
+            clip_to_roi=True,
+            draw_roi=True,
+        )
+        draw_seconds = time.perf_counter() - draw_started
+        done_line("展示图", draw_seconds)
+    stage_timing_total = merge_stage_timings_ms(
+        infer_stage_timing,
+        classifier_stats.get("stage_timing_ms"),
+        {"draw_outputs_ms": draw_seconds * 1000.0},
     )
-    draw_manifest_boxes(
-        manifest_path,
-        out_dir / "localization_boxes_raw",
-        include_background=True,
-        use_expanded_bbox=False,
-        clip_to_roi=True,
-        draw_roi=True,
-    )
-    draw_seconds = time.perf_counter() - draw_started
-    done_line("展示图", draw_seconds)
 
     if not args.keep_extra_outputs:
         for child in [
@@ -177,8 +200,9 @@ def main() -> None:
         ]:
             _remove_child(out_dir, child)
 
-    boxed_overlay = out_dir / "boxed_overlays" / f"{image_id}.png"
-    localization_overlay = out_dir / "localization_boxes_raw" / f"{image_id}.png"
+    review_outputs_enabled = str(cfg.runtime.get("mode", "review")).lower() != "online"
+    boxed_overlay = out_dir / "boxed_overlays" / f"{image_id}.png" if review_outputs_enabled else None
+    localization_overlay = out_dir / "localization_boxes_raw" / f"{image_id}.png" if review_outputs_enabled else None
     heatmap = out_dir / "heatmaps" / f"{image_id}.png"
     total_seconds = time.perf_counter() - script_started
 
@@ -203,15 +227,21 @@ def main() -> None:
         "infer_image_seconds": round(infer_seconds, 3),
         "draw_outputs_seconds": round(draw_seconds, 3),
         "classifier_seconds": round(classifier_seconds, 3) if args.run_classifier else None,
+        "stage_timing_ms": stage_timing_total,
+        "classifier_stats": classifier_stats if args.run_classifier else None,
         "total_script_seconds": round(total_seconds, 3),
         "timing_steps": timing_steps,
         "validation": validation,
         "outputs": {
             "proposals": str(manifest_path),
             "classified_proposals": str(classified_manifest_path) if classified_manifest_path.exists() else None,
-            "boxed_overlay": str(boxed_overlay) if boxed_overlay.exists() else None,
-            "classified_overlay": str(boxed_overlay) if args.run_classifier and boxed_overlay.exists() else None,
-            "localization_overlay": str(localization_overlay) if localization_overlay.exists() else None,
+            "boxed_overlay": str(boxed_overlay) if boxed_overlay is not None and boxed_overlay.exists() else None,
+            "classified_overlay": str(boxed_overlay)
+            if args.run_classifier and boxed_overlay is not None and boxed_overlay.exists()
+            else None,
+            "localization_overlay": str(localization_overlay)
+            if localization_overlay is not None and localization_overlay.exists()
+            else None,
             "heatmap": str(heatmap) if heatmap.exists() else None,
             "crops_dir": str(out_dir / "crops") if (out_dir / "crops").exists() else None,
         },
