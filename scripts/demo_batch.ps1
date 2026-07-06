@@ -1,0 +1,88 @@
+param(
+    [string]$PythonExe = "C:\Users\kans\.conda\envs\steelad-cu130\python.exe",
+    [string[]]$ImageIds = @(),
+    [string[]]$ImagePaths = @(),
+    [string]$InputDir = "data/raw_unlabeled",
+    [string]$OutDir = "",
+    [int]$Warmup = 1,
+    [switch]$OpenResult,
+    [switch]$KeepExtraOutputs
+)
+
+$ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+Set-Location $RepoRoot
+$env:PYTHONPATH = "src"
+
+if (-not (Test-Path $PythonExe)) {
+    throw "Python not found: $PythonExe"
+}
+if (-not (Test-Path $InputDir)) {
+    throw "Input dir not found: $InputDir"
+}
+
+function Expand-ImageIdList {
+    param([string[]]$Values)
+    $Expanded = @()
+    foreach ($Value in $Values) {
+        foreach ($Part in ($Value -split '[,\s]+')) {
+            if (-not [string]::IsNullOrWhiteSpace($Part)) {
+                $Expanded += $Part.Trim()
+            }
+        }
+    }
+    return $Expanded
+}
+
+$ImageIds = Expand-ImageIdList $ImageIds
+
+if ($ImageIds.Count -eq 0 -and $ImagePaths.Count -eq 0) {
+    throw "No images specified. Use -ImageIds 1016,1040 or -ImagePaths path1,path2."
+}
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $FirstName = if ($ImageIds.Count -gt 0) { $ImageIds[0] } else { [System.IO.Path]::GetFileNameWithoutExtension($ImagePaths[0]) }
+    $Count = $ImageIds.Count + $ImagePaths.Count
+    $OutDir = "runs/show_batch_${FirstName}_${Count}imgs_$Stamp"
+}
+
+$Arguments = @(
+    "scripts/demo_batch_images.py",
+    "--config", "configs/default.yaml",
+    "--profile", "configs/profiles/formal_5070_recall.yaml",
+    "--checkpoint", "artifacts/checkpoints/apc_feature_adapter.pt",
+    "--memory-bank", "artifacts/memory_bank/memory_bank.pt",
+    "--classifier-config", "configs/classifier.yaml",
+    "--input-dir", $InputDir,
+    "--out-dir", $OutDir,
+    "--warmup", "$Warmup",
+    "--hide-timing",
+    "--show-key-timing"
+)
+
+foreach ($ImageId in $ImageIds) {
+    $Arguments += @("--image-id", $ImageId)
+}
+foreach ($ImagePath in $ImagePaths) {
+    $Arguments += @("--image", $ImagePath)
+}
+if ($KeepExtraOutputs) {
+    $Arguments += "--keep-extra-outputs"
+}
+
+& $PythonExe @Arguments
+if ($LASTEXITCODE -ne 0) {
+    throw "batch demo failed with exit code $LASTEXITCODE"
+}
+
+$SummaryPath = Join-Path $OutDir "batch_summary.json"
+if ($OpenResult -and (Test-Path $SummaryPath)) {
+    $OverlayDir = Join-Path $OutDir "boxed_overlays"
+    if (Test-Path $OverlayDir) {
+        Invoke-Item $OverlayDir
+    }
+}
