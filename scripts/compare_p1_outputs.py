@@ -62,7 +62,8 @@ def _is_background(row: dict[str, Any]) -> bool | None:
     class_name = row.get("classifier_class_name")
     if class_id is None and class_name is None:
         return None
-    return class_name is not None and "background" in str(class_name).lower()
+    name = str(class_name or "").lower()
+    return "background" in name or "背景" in name
 
 
 def compare_manifests(baseline_path: Path, current_path: Path) -> dict[str, Any]:

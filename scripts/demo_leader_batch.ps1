@@ -1,5 +1,6 @@
 param(
     [string]$PythonExe = "C:\Users\kans\.conda\envs\steelad-cu130\python.exe",
+    [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [ValidateSet("", "review", "online")]
     [string]$RuntimeMode = "",
     [switch]$NoOpenResult,
@@ -12,6 +13,7 @@ $Arguments = @(
     "-ExecutionPolicy", "Bypass",
     "-File", (Join-Path $PSScriptRoot "demo_batch.ps1"),
     "-PythonExe", $PythonExe,
+    "-MemoryBank", $MemoryBank,
     "-ImageIds", "1016,1040,1042,1090,1139,1188,1209"
 )
 

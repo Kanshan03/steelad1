@@ -1,6 +1,7 @@
 param(
     [string]$PythonExe = "C:\Users\kans\.conda\envs\steelad-cu130\python.exe",
     [string]$ImagePath = "data/raw_unlabeled/1002.jpg",
+    [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [int]$Warmup = 5,
     [int]$Repeats = 30,
     [string]$Output = ""
@@ -20,8 +21,12 @@ if (-not (Test-Path $PythonExe)) {
 if (-not (Test-Path $ImagePath)) {
     throw "Image not found: $ImagePath"
 }
+if (-not (Test-Path $MemoryBank)) {
+    throw "Memory bank not found: $MemoryBank"
+}
 
 $ResolvedImagePath = (Resolve-Path $ImagePath).Path
+$ResolvedMemoryBank = (Resolve-Path $MemoryBank).Path
 if ([string]::IsNullOrWhiteSpace($Output)) {
     $ImageId = [System.IO.Path]::GetFileNameWithoutExtension($ResolvedImagePath)
     $Output = "runs/demo_${ImageId}_fps/benchmark_fps.json"
@@ -31,7 +36,7 @@ if ([string]::IsNullOrWhiteSpace($Output)) {
     --config configs/default.yaml `
     --profile configs/profiles/formal_5070_recall.yaml `
     --checkpoint artifacts/checkpoints/apc_feature_adapter.pt `
-    --memory-bank artifacts/memory_bank/memory_bank.pt `
+    --memory-bank $ResolvedMemoryBank `
     --image $ResolvedImagePath `
     --warmup $Warmup `
     --repeats $Repeats `

@@ -4,6 +4,7 @@ param(
     [string[]]$ImagePaths = @(),
     [string]$InputDir = "data/raw_unlabeled",
     [string]$OutDir = "",
+    [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [int]$Warmup = 1,
     [ValidateSet("", "review", "online")]
     [string]$RuntimeMode = "",
@@ -24,6 +25,9 @@ if (-not (Test-Path $PythonExe)) {
 }
 if (-not (Test-Path $InputDir)) {
     throw "Input dir not found: $InputDir"
+}
+if (-not (Test-Path $MemoryBank)) {
+    throw "Memory bank not found: $MemoryBank"
 }
 
 function Expand-ImageIdList {
@@ -57,7 +61,7 @@ $Arguments = @(
     "--config", "configs/default.yaml",
     "--profile", "configs/profiles/formal_5070_recall.yaml",
     "--checkpoint", "artifacts/checkpoints/apc_feature_adapter.pt",
-    "--memory-bank", "artifacts/memory_bank/memory_bank.pt",
+    "--memory-bank", (Resolve-Path $MemoryBank).Path,
     "--classifier-config", "configs/classifier.yaml",
     "--input-dir", $InputDir,
     "--out-dir", $OutDir,
