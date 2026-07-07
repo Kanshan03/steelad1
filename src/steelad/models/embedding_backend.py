@@ -10,6 +10,14 @@ import torch.nn.functional as F
 from steelad.models.feature_pool import make_patch_embeddings
 
 
+def _format_actual_backend(backends: set[str], default: str) -> str:
+    if not backends:
+        return default
+    if len(backends) == 1:
+        return next(iter(backends))
+    return "mixed:" + ",".join(sorted(backends))
+
+
 class FeatureExtractorBackend(Protocol):
     def infer_embeddings(
         self,
@@ -24,6 +32,8 @@ class PyTorchEmbeddingBackend:
     def __init__(self, backbone: torch.nn.Module, normalize: bool = True):
         self.backbone = backbone
         self.normalize = bool(normalize)
+        self.backend_name = "pytorch"
+        self.fallback_events: list[dict[str, object]] = []
 
     def infer_embeddings(
         self,
@@ -40,6 +50,9 @@ class PyTorchEmbeddingBackend:
             features = self.backbone(x)
         with profiler.measure("embedding"):
             return make_patch_embeddings(features, normalize=self.normalize)
+
+    def actual_backend(self) -> str:
+        return self.backend_name
 
 
 @dataclass
@@ -72,6 +85,9 @@ class TensorRTEmbeddingBackend:
         self._sessions: dict[str, _TensorRTSession] = {}
         self._keepalive: tuple[torch.Tensor, torch.Tensor] | None = None
         self.last_error: str | None = None
+        self.backend_name = "tensorrt"
+        self._actual_backends: set[str] = set()
+        self.fallback_events: list[dict[str, object]] = []
 
     @staticmethod
     def _normalize_scale_key(scale_name: str) -> str:
@@ -91,6 +107,17 @@ class TensorRTEmbeddingBackend:
     ) -> torch.Tensor:
         self.last_error = f"{type(exc).__name__}: {exc}"
         if self.fallback_on_error and self.fallback_backend is not None:
+            actual = str(getattr(self.fallback_backend, "backend_name", "fallback"))
+            self._actual_backends.add(actual)
+            self.fallback_events.append(
+                {
+                    "backend": "feature",
+                    "scale": self._normalize_scale_key(scale_name),
+                    "requested": self.backend_name,
+                    "actual": actual,
+                    "reason": self.last_error,
+                }
+            )
             return self.fallback_backend.infer_embeddings(x, scale_name, profiler=profiler)
         raise exc
 
@@ -174,6 +201,7 @@ class TensorRTEmbeddingBackend:
         if not ok:
             raise RuntimeError(f"TensorRT execute_async_v3 failed for {scale_name}")
         self._keepalive = (x_trt, output)
+        self._actual_backends.add(self.backend_name)
         return output
 
     def infer_embeddings(
@@ -190,6 +218,13 @@ class TensorRTEmbeddingBackend:
         except Exception as exc:
             return self._fallback(x, scale_name, profiler, exc)
 
+    @property
+    def fallback_count(self) -> int:
+        return len(self.fallback_events)
+
+    def actual_backend(self) -> str:
+        return _format_actual_backend(self._actual_backends, self.backend_name)
+
 
 class CompareEmbeddingBackend:
     def __init__(
@@ -202,6 +237,7 @@ class CompareEmbeddingBackend:
         self.candidate_backend = candidate_backend
         self.return_candidate = bool(return_candidate)
         self.records: list[dict[str, object]] = []
+        self.backend_name = "compare"
 
     @staticmethod
     def _quantile_1d(values: torch.Tensor, q: float) -> float:
@@ -259,3 +295,17 @@ class CompareEmbeddingBackend:
             }
             self.records.append(record)
             return reference
+
+    @property
+    def fallback_events(self) -> list[dict[str, object]]:
+        return list(getattr(self.candidate_backend, "fallback_events", []))
+
+    @property
+    def fallback_count(self) -> int:
+        return len(self.fallback_events)
+
+    def actual_backend(self) -> str:
+        actual_fn = getattr(self.candidate_backend, "actual_backend", None)
+        if callable(actual_fn):
+            return f"compare:{actual_fn()}"
+        return self.backend_name

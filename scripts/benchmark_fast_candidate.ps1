@@ -21,6 +21,38 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 $env:PYTHONPATH = "src"
 
+function Write-FailFastBenchmarkMetadata {
+    param([string]$Reason)
+
+    $OutputPath = [System.IO.Path]::GetFullPath($Output)
+    $OutputDir = Split-Path -Parent $OutputPath
+    $FailFastPath = Join-Path $OutputDir "$([System.IO.Path]::GetFileNameWithoutExtension($OutputPath)).failfast.json"
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+
+    $Payload = [ordered]@{
+        stage = "benchmark_fast_candidate_fail_fast"
+        reason = $Reason
+        profile = $Profile
+        image = $ImagePath
+        feature_backend_requested = "tensorrt"
+        feature_backend_actual = "not_run"
+        knn_backend_requested = "fp16_gemm_stream_top1"
+        knn_backend_actual = "not_run"
+        map_rebuild_backend_requested = "gpu_fused"
+        map_rebuild_backend_actual = "not_run"
+        aux_map_backend_requested = "torch"
+        aux_map_backend_actual = "not_run"
+        dark_blob_backend_requested = "torch"
+        dark_blob_backend_actual = "not_run"
+        fallback_count = 0
+        fallback_reasons = @($Reason)
+        degraded_fast_path = $true
+        profile_invalid_for_speed = $true
+        fail_fast = $true
+    }
+    $Payload | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $FailFastPath
+}
+
 if (-not (Test-Path $PythonExe)) {
     throw "Python not found: $PythonExe"
 }
@@ -38,10 +70,14 @@ if (-not (Test-Path $Profile)) {
 }
 if (-not $AllowTrtFallback) {
     if (-not (Test-Path $Trt512Engine)) {
-        throw "TensorRT 512 engine not found: $Trt512Engine"
+        $Reason = "TensorRT 512 engine not found: $Trt512Engine"
+        Write-FailFastBenchmarkMetadata -Reason $Reason
+        throw $Reason
     }
     if (-not (Test-Path $Trt768Engine)) {
-        throw "TensorRT 768 engine not found: $Trt768Engine"
+        $Reason = "TensorRT 768 engine not found: $Trt768Engine"
+        Write-FailFastBenchmarkMetadata -Reason $Reason
+        throw $Reason
     }
 }
 

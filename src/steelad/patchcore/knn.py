@@ -131,7 +131,7 @@ def knn_l2_top1_normalized_mm_stream(
 
 
 @torch.inference_mode()
-def knn_l2_scores(
+def _knn_l2_scores_once(
     query: torch.Tensor,
     memory: torch.Tensor,
     k: int = 9,
@@ -140,14 +140,9 @@ def knn_l2_scores(
     distance: str = "l2",
     backend: str = "cdist",
     memory_t: torch.Tensor | None = None,
-    memory_dtype: str | None = None,
     query_block: int | None = None,
     memory_block: int | None = None,
-    fallback_backend: str | None = None,
-    fallback_on_error: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute kNN distances from query patches to the PatchCore memory bank."""
-    del memory_dtype, fallback_backend, fallback_on_error
     backend = str(backend or "cdist").lower()
     if backend == "cdist":
         return knn_l2_topk_cdist(
@@ -182,3 +177,83 @@ def knn_l2_scores(
             distance=distance,
         )
     raise ValueError(f"Unsupported KNN backend: {backend}")
+
+
+def _record_knn_status(
+    backend_status: dict[str, object] | None,
+    requested: str,
+    actual: str,
+    fallback_reasons: list[str] | None = None,
+) -> None:
+    if backend_status is None:
+        return
+    reasons = list(fallback_reasons or [])
+    backend_status.update(
+        {
+            "requested": requested,
+            "actual": actual,
+            "fallback_count": len(reasons),
+            "fallback_reasons": reasons,
+        }
+    )
+
+
+@torch.inference_mode()
+def knn_l2_scores(
+    query: torch.Tensor,
+    memory: torch.Tensor,
+    k: int = 9,
+    chunk_query: int = 8192,
+    chunk_memory: int = 65536,
+    distance: str = "l2",
+    backend: str = "cdist",
+    memory_t: torch.Tensor | None = None,
+    memory_dtype: str | None = None,
+    query_block: int | None = None,
+    memory_block: int | None = None,
+    fallback_backend: str | None = None,
+    fallback_on_error: bool | None = None,
+    backend_status: dict[str, object] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute kNN distances from query patches to the PatchCore memory bank."""
+    del memory_dtype
+    requested = str(backend or "cdist").lower()
+    try:
+        result = _knn_l2_scores_once(
+            query,
+            memory,
+            k=k,
+            chunk_query=chunk_query,
+            chunk_memory=chunk_memory,
+            distance=distance,
+            backend=requested,
+            memory_t=memory_t,
+            query_block=query_block,
+            memory_block=memory_block,
+        )
+    except Exception as exc:
+        fallback = str(fallback_backend or "").lower()
+        can_fallback = bool(fallback_on_error) and fallback and fallback != requested
+        if not can_fallback:
+            _record_knn_status(backend_status, requested, requested)
+            if backend_status is not None:
+                backend_status["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        reason = f"{type(exc).__name__}: {exc}"
+        result = _knn_l2_scores_once(
+            query,
+            memory,
+            k=k,
+            chunk_query=chunk_query,
+            chunk_memory=chunk_memory,
+            distance=distance,
+            backend=fallback,
+            memory_t=memory_t,
+            query_block=query_block,
+            memory_block=memory_block,
+        )
+        _record_knn_status(backend_status, requested, fallback, [reason])
+        return result
+
+    _record_knn_status(backend_status, requested, requested)
+    return result

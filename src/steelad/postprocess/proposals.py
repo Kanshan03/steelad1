@@ -211,15 +211,39 @@ def _dark_residual_crop_torch(crop: np.ndarray, sigma: float, device_name: str =
     return residual.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
 
 
-def _dark_residual_crop(crop: np.ndarray, dcfg: dict, sigma: float) -> np.ndarray:
+def _record_dark_blob_fallback(
+    fallback_events: list[dict[str, object]] | None,
+    requested: str,
+    actual: str,
+    exc: Exception,
+) -> None:
+    if fallback_events is None:
+        return
+    fallback_events.append(
+        {
+            "backend": "dark_blob",
+            "requested": requested,
+            "actual": actual,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    )
+
+
+def _dark_residual_crop(
+    crop: np.ndarray,
+    dcfg: dict,
+    sigma: float,
+    fallback_events: list[dict[str, object]] | None = None,
+) -> np.ndarray:
     backend = str(dcfg.get("backend", "cv2")).lower()
     if backend not in {"torch", "torch_gpu", "gpu"}:
         return _dark_residual_crop_cv2(crop, sigma)
     try:
         return _dark_residual_crop_torch(crop, sigma, str(dcfg.get("torch_device", "cuda")))
-    except Exception:
+    except Exception as exc:
         if not bool(dcfg.get("backend_fallback_on_error", True)):
             raise
+        _record_dark_blob_fallback(fallback_events, backend, "cv2", exc)
         return _dark_residual_crop_cv2(crop, sigma)
 
 
@@ -306,7 +330,12 @@ def proposals_from_anomaly_map(
     return select_top_proposals(out, cfg, profiler=profiler)
 
 
-def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -> list[Proposal]:
+def dark_blob_supplement_proposals(
+    gray: np.ndarray,
+    roi: ValidROI,
+    cfg: dict,
+    fallback_events: list[dict[str, object]] | None = None,
+) -> list[Proposal]:
     dcfg = cfg.get("dark_blob", {})
     if not dcfg.get("enabled", False):
         return []
@@ -320,7 +349,7 @@ def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -
         return []
 
     sigma = float(dcfg.get("background_sigma", 31.0))
-    dark_residual = _dark_residual_crop(crop, dcfg, sigma)
+    dark_residual = _dark_residual_crop(crop, dcfg, sigma, fallback_events=fallback_events)
 
     contrast_quantile = float(dcfg.get("contrast_quantile", 0.99))
     min_contrast = float(dcfg.get("min_contrast", 18.0))

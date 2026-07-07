@@ -16,7 +16,6 @@ from steelad.infer.engine import PatchCoreInferEngine
 from steelad.patchcore.memory_bank import load_memory_bank
 from steelad.postprocess.proposals import (
     combine_with_supplement_proposals,
-    dark_blob_supplement_proposals,
     proposals_from_anomaly_map,
 )
 from steelad.utils.profiling import (
@@ -91,12 +90,19 @@ def _time_call(fn) -> tuple[float, Any]:
     return time.perf_counter() - started, result
 
 
-def _proposal_postprocess(cfg, gray, amap, roi_xyxy: list[int], profile_timing: bool = False) -> tuple[int, dict[str, float]]:
+def _proposal_postprocess(
+    cfg,
+    engine: PatchCoreInferEngine,
+    gray,
+    amap,
+    roi_xyxy: list[int],
+    profile_timing: bool = False,
+) -> tuple[int, dict[str, float]]:
     roi = ValidROI(*roi_xyxy)
     profiler = StageProfiler(profile_timing)
     proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=profiler)
     with profiler.measure("dark_blob"):
-        dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+        dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
     if dark_blob_proposals:
         proposals = combine_with_supplement_proposals(
             proposals,
@@ -234,7 +240,7 @@ def main() -> None:
     post_times: list[float] = []
     proposal_count = 0
     for _ in range(args.repeats):
-        elapsed, result = _time_call(lambda: _proposal_postprocess(cfg, gray, last_amap, last_roi_xyxy))
+        elapsed, result = _time_call(lambda: _proposal_postprocess(cfg, engine, gray, last_amap, last_roi_xyxy))
         proposal_count, _timing = result
         post_times.append(elapsed)
 
@@ -255,6 +261,7 @@ def main() -> None:
             _elapsed, result = _time_call(
                 lambda amap=profile_amap, roi=profile_roi_xyxy: _proposal_postprocess(
                     cfg,
+                    engine,
                     gray,
                     amap,
                     roi,
@@ -273,6 +280,7 @@ def main() -> None:
     post_stats = _stats(post_times)
     candidate_mean_s = (map_stats["mean_ms"] + post_stats["mean_ms"]) / 1000.0
     candidate_fps = 1.0 / candidate_mean_s if candidate_mean_s > 0 else 0.0
+    backend_observability = engine.backend_observability(speed_sensitive=True)
 
     output = {
         "image": str(image_path),
@@ -303,6 +311,7 @@ def main() -> None:
         ),
         "last_tile_stats": engine.last_tile_stats,
         "trt_fallback_on_error": bool(cfg.runtime.get("trt_fallback_on_error", True)),
+        **backend_observability,
         "proposal_count": int(proposal_count),
         "core_anomaly_map": map_stats,
         "proposal_postprocess": post_stats,
@@ -341,6 +350,7 @@ def main() -> None:
             "stage_profile_uses_cuda_sync": torch.cuda.is_available(),
             "proposal_count": int(proposal_count),
             "candidate_no_save_estimate": output["candidate_no_save_estimate"],
+            **backend_observability,
             "stage_timing_ms": output["stage_timing_ms"],
             "stage_timing_stats": output["stage_timing_stats"],
             "samples_ms": stage_samples,
@@ -366,6 +376,8 @@ def main() -> None:
     print(f"候选后处理: {post_stats['mean_ms']:.3f} ms/张")
     print(f"候选检测合计（不写文件/不分类/不画图）: {candidate_mean_s * 1000.0:.3f} ms/张, {candidate_fps:.3f} FPS")
     print(f"候选数量: {proposal_count}")
+    if output["profile_invalid_for_speed"]:
+        print("fast profile fallback detected: profile_invalid_for_speed=true")
     print(f"结果 JSON: {output_path}")
     if args.profile_stages:
         print(f"Stage profile JSON: {output.get('stage_profile_path')}")

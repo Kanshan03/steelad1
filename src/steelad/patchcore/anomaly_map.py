@@ -12,6 +12,17 @@ from steelad.data.roi import ValidROI
 from steelad.utils.array_stats import linear_quantile
 
 
+def normalize_map_rebuild_backend(backend: str | None) -> str:
+    return str(backend or "cpu_scipy").strip().lower()
+
+
+def map_rebuild_backend_for_device(requested_backend: str | None, device_type: str) -> tuple[str, str | None]:
+    requested = normalize_map_rebuild_backend(requested_backend)
+    if requested in {"gpu_fused", "torch_gpu"} and str(device_type).lower() != "cuda":
+        return "cpu_scipy", f"{requested} requires CUDA device; using cpu_scipy"
+    return requested, None
+
+
 def _torch_gaussian_kernel1d(
     sigma: float,
     *,

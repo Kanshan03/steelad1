@@ -51,28 +51,43 @@ function Update-FastProfileMetadata {
     }
 
     $Summary = Get-Content -Raw $SummaryPath | ConvertFrom-Json
-    $KnnFallbackCount = 0
-    $MapFallbackCount = 0
-    $AuxFallbackCount = 0
-    foreach ($Item in @($Summary.per_image)) {
-        $Stats = $Item.tile_stats
-        if ($null -ne $Stats) {
-            $KnnFallbackCount = [Math]::Max($KnnFallbackCount, [int]$Stats.knn_fallback_count)
-            $MapFallbackCount = [Math]::Max($MapFallbackCount, [int]$Stats.map_rebuild_fallback_count)
-            $AuxFallbackCount = [Math]::Max($AuxFallbackCount, [int]$Stats.aux_map_fallback_count)
+    if ($null -ne $Summary.fallback_count) {
+        $FallbackCount = [int]$Summary.fallback_count
+        $FallbackReasons = @($Summary.fallback_reasons)
+        $Degraded = $EngineMissing -or [bool]$Summary.degraded_fast_path
+    } else {
+        $KnnFallbackCount = 0
+        $MapFallbackCount = 0
+        $AuxFallbackCount = 0
+        foreach ($Item in @($Summary.per_image)) {
+            $Stats = $Item.tile_stats
+            if ($null -ne $Stats) {
+                $KnnFallbackCount = [Math]::Max($KnnFallbackCount, [int]$Stats.knn_fallback_count)
+                $MapFallbackCount = [Math]::Max($MapFallbackCount, [int]$Stats.map_rebuild_fallback_count)
+                $AuxFallbackCount = [Math]::Max($AuxFallbackCount, [int]$Stats.aux_map_fallback_count)
+            }
         }
+        $FallbackCount = $KnnFallbackCount + $MapFallbackCount + $AuxFallbackCount
+        $FallbackReasons = @()
+        $Degraded = $EngineMissing -or ($FallbackCount -gt 0)
     }
-    $FallbackCount = $KnnFallbackCount + $MapFallbackCount + $AuxFallbackCount
-    $Degraded = $EngineMissing -or ($FallbackCount -gt 0)
     $FastProfile = [ordered]@{
         profile = $ProfilePath
         review_mode = $Review
         trt_fallback_allowed = $FallbackAllowed
         trt_engine_missing = $EngineMissing
+        feature_backend_requested = $Summary.feature_backend_requested
+        feature_backend_actual = $Summary.feature_backend_actual
+        knn_backend_requested = $Summary.knn_backend_requested
+        knn_backend_actual = $Summary.knn_backend_actual
+        map_rebuild_backend_requested = $Summary.map_rebuild_backend_requested
+        map_rebuild_backend_actual = $Summary.map_rebuild_backend_actual
+        aux_map_backend_requested = $Summary.aux_map_backend_requested
+        aux_map_backend_actual = $Summary.aux_map_backend_actual
+        dark_blob_backend_requested = $Summary.dark_blob_backend_requested
+        dark_blob_backend_actual = $Summary.dark_blob_backend_actual
         fallback_count = $FallbackCount
-        knn_fallback_count = $KnnFallbackCount
-        map_rebuild_fallback_count = $MapFallbackCount
-        aux_map_fallback_count = $AuxFallbackCount
+        fallback_reasons = $FallbackReasons
         degraded_fast_path = $Degraded
         profile_invalid_for_speed = $false
     }

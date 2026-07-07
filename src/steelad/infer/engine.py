@@ -27,6 +27,7 @@ from steelad.models.embedding_backend import (
 )
 from steelad.models.feature_pool import patch_grid_shape_from_image_hw
 from steelad.patchcore.anomaly_map import (
+    map_rebuild_backend_for_device,
     patch_scores_to_anomaly_map_tensors,
     patch_scores_to_anomaly_maps,
     photometric_anomaly_crop,
@@ -59,6 +60,22 @@ def _manifest_path(path: Path | None) -> str | None:
 
 def _memory_meta_for_json(meta: dict) -> dict:
     return {key: value for key, value in meta.items() if key != "memory"}
+
+
+def _format_actual_backend(backends: set[str], default: str) -> str:
+    if not backends:
+        return default
+    if len(backends) == 1:
+        return next(iter(backends))
+    return "mixed:" + ",".join(sorted(backends))
+
+
+def _fallback_reason_text(event: dict[str, object]) -> str:
+    backend = event.get("backend", "backend")
+    requested = event.get("requested", "unknown")
+    actual = event.get("actual", "unknown")
+    reason = event.get("reason", "")
+    return f"{backend}: {requested} -> {actual}: {reason}"
 
 
 def _runtime_mode(cfg: Config) -> str:
@@ -329,12 +346,26 @@ class PatchCoreInferEngine:
         self.backbone = build_backbone_from_config(cfg)
         load_backbone_checkpoint(self.backbone, checkpoint, device="cpu")
         self.backbone.to(self.device).eval()
+        runtime_cfg = dict(cfg.runtime)
+        self.feature_backend_requested = str(runtime_cfg.get("feature_backend", "pytorch")).lower()
+        if bool(runtime_cfg.get("compare_trt_pytorch", False)):
+            self.feature_backend_requested = "compare"
         self.feature_backend = self._build_feature_backend()
         self.knn_cfg = dict(cfg.patchcore.get("knn", {}))
         self.knn_backend = str(self.knn_cfg.get("backend", "cdist")).lower()
         self.knn_fallback_backend = str(self.knn_cfg.get("fallback_backend", "normalized_gemm")).lower()
         self.knn_fallback_on_error = bool(self.knn_cfg.get("fallback_on_error", True))
+        self.knn_cfg.setdefault("backend", self.knn_backend)
+        self.knn_cfg.setdefault("fallback_backend", self.knn_fallback_backend)
+        self.knn_cfg.setdefault("fallback_on_error", self.knn_fallback_on_error)
         self.knn_fallback_count = 0
+        self._backend_actual: dict[str, set[str]] = {
+            "knn": set(),
+            "map_rebuild": set(),
+            "aux_map": set(),
+            "dark_blob": set(),
+        }
+        self._fallback_events: list[dict[str, object]] = []
         self.memory = self._prepare_memory(memory)
         self.memory_t = (
             self.memory.t().contiguous()
@@ -352,6 +383,8 @@ class PatchCoreInferEngine:
         self.aux_map_backend = str(cfg.runtime.get("aux_map_backend", "cv2")).lower()
         self.aux_map_fallback_on_error = bool(cfg.runtime.get("aux_map_fallback_on_error", True))
         self.aux_map_fallback_count = 0
+        self.dark_blob_backend = str(cfg.postprocess.get("dark_blob", {}).get("backend", "cv2")).lower()
+        self.dark_blob_fallback_count = 0
         self._tile_tensor_buffers = _TileTensorBatchBuffers(
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
@@ -363,15 +396,68 @@ class PatchCoreInferEngine:
     def _knn_backend_uses_memory_t(backend: str) -> bool:
         return str(backend).lower() in {"normalized_gemm", "fp16_gemm_stream_top1"}
 
+    def _record_backend_actual(self, backend_key: str, backend_name: str) -> None:
+        self._backend_actual.setdefault(backend_key, set()).add(str(backend_name).lower())
+
+    def _record_fallback(self, backend_key: str, requested: str, actual: str, reason: str) -> None:
+        event = {
+            "backend": backend_key,
+            "requested": str(requested).lower(),
+            "actual": str(actual).lower(),
+            "reason": reason,
+        }
+        self._fallback_events.append(event)
+        self._record_backend_actual(backend_key, str(actual).lower())
+
+    def _actual_backend(self, backend_key: str, requested: str) -> str:
+        return _format_actual_backend(self._backend_actual.get(backend_key, set()), str(requested).lower())
+
+    def _feature_backend_actual(self) -> str:
+        actual_backend = getattr(self.feature_backend, "actual_backend", None)
+        if callable(actual_backend):
+            return str(actual_backend())
+        return self.feature_backend_requested
+
+    def _all_fallback_events(self) -> list[dict[str, object]]:
+        events = list(getattr(self.feature_backend, "fallback_events", []))
+        events.extend(self._fallback_events)
+        return events
+
+    def backend_observability(self, *, speed_sensitive: bool = False) -> dict[str, object]:
+        events = self._all_fallback_events()
+        fallback_reasons: list[str] = []
+        seen: set[str] = set()
+        for event in events:
+            reason = _fallback_reason_text(event)
+            if reason not in seen:
+                fallback_reasons.append(reason)
+                seen.add(reason)
+        fallback_count = len(events)
+        return {
+            "feature_backend_requested": self.feature_backend_requested,
+            "feature_backend_actual": self._feature_backend_actual(),
+            "knn_backend_requested": self.knn_backend,
+            "knn_backend_actual": self._actual_backend("knn", self.knn_backend),
+            "map_rebuild_backend_requested": self.map_rebuild_backend,
+            "map_rebuild_backend_actual": self._actual_backend("map_rebuild", self.map_rebuild_backend),
+            "aux_map_backend_requested": self.aux_map_backend,
+            "aux_map_backend_actual": self._actual_backend("aux_map", self.aux_map_backend),
+            "dark_blob_backend_requested": self.dark_blob_backend,
+            "dark_blob_backend_actual": self._actual_backend("dark_blob", self.dark_blob_backend),
+            "fallback_count": fallback_count,
+            "fallback_reasons": fallback_reasons,
+            "fallback_events": events,
+            "degraded_fast_path": fallback_count > 0,
+            "profile_invalid_for_speed": bool(speed_sensitive and fallback_count > 0),
+        }
+
     def _build_feature_backend(self):
         pytorch_backend = PyTorchEmbeddingBackend(
             self.backbone,
             normalize=self.cfg.model.get("normalize_embedding", True),
         )
         runtime_cfg = dict(self.cfg.runtime)
-        backend_name = str(runtime_cfg.get("feature_backend", "pytorch")).lower()
-        if bool(runtime_cfg.get("compare_trt_pytorch", False)):
-            backend_name = "compare"
+        backend_name = self.feature_backend_requested
         if backend_name == "pytorch":
             return pytorch_backend
         engine_paths = {
@@ -420,26 +506,43 @@ class PatchCoreInferEngine:
         return {_scale_key(scale): scale for scale in self.cfg.tiling["scales"]}
 
     def _use_gpu_map_rebuild(self) -> bool:
-        return self.map_rebuild_backend in {"gpu_fused", "torch_gpu"} and self.device.type == "cuda"
+        actual, reason = map_rebuild_backend_for_device(self.map_rebuild_backend, self.device.type)
+        if reason is not None:
+            if not self.map_rebuild_fallback_on_error:
+                raise RuntimeError(reason)
+            self.map_rebuild_fallback_count += 1
+            self._record_fallback("map_rebuild", self.map_rebuild_backend, actual, reason)
+            return False
+        if actual in {"gpu_fused", "torch_gpu"}:
+            return True
+        self._record_backend_actual("map_rebuild", actual)
+        return False
 
     def _use_torch_aux_maps(self) -> bool:
-        return self.aux_map_backend in {"torch", "torch_gpu", "gpu"} and self.device.type == "cuda"
+        if self.aux_map_backend not in {"torch", "torch_gpu", "gpu"}:
+            self._record_backend_actual("aux_map", self.aux_map_backend)
+            return False
+        if self.device.type == "cuda":
+            return True
+        reason = f"{self.aux_map_backend} requires CUDA device; using cv2"
+        if not self.aux_map_fallback_on_error:
+            raise RuntimeError(reason)
+        self.aux_map_fallback_count += 1
+        self._record_fallback("aux_map", self.aux_map_backend, "cv2", reason)
+        return False
 
     def _knn_scores(self, embeddings: torch.Tensor, batch_size: int, patch_count: int, embedding_dim: int) -> torch.Tensor:
         query = embeddings.reshape(batch_size * patch_count, embedding_dim)
-        try:
-            dist, _idx = knn_l2_scores(query, self.memory, memory_t=self.memory_t, **self.knn_cfg)
-        except Exception:
-            if (
-                not self.knn_fallback_on_error
-                or self.knn_fallback_backend == self.knn_backend
-                or not self.knn_fallback_backend
-            ):
-                raise
-            fallback_cfg = dict(self.knn_cfg)
-            fallback_cfg["backend"] = self.knn_fallback_backend
-            dist, _idx = knn_l2_scores(query, self.memory, memory_t=self.memory_t, **fallback_cfg)
-            self.knn_fallback_count += 1
+        backend_status: dict[str, object] = {}
+        dist, _idx = knn_l2_scores(query, self.memory, memory_t=self.memory_t, backend_status=backend_status, **self.knn_cfg)
+        actual = str(backend_status.get("actual", self.knn_backend))
+        fallback_count = int(backend_status.get("fallback_count", 0))
+        if fallback_count:
+            self.knn_fallback_count += fallback_count
+            for reason in backend_status.get("fallback_reasons", []):
+                self._record_fallback("knn", self.knn_backend, actual, str(reason))
+        else:
+            self._record_backend_actual("knn", actual)
         return dist[:, 0].reshape(batch_size, patch_count)
 
     def _patch_scores_to_tile_maps(
@@ -458,11 +561,19 @@ class PatchCoreInferEngine:
                     out_hw=out_hw,
                     gaussian_sigma=gaussian_sigma,
                 )
+                self._record_backend_actual("map_rebuild", self.map_rebuild_backend)
                 return [maps[index] for index in range(maps.shape[0])]
-            except Exception:
+            except Exception as exc:
                 if not self.map_rebuild_fallback_on_error:
                     raise
                 self.map_rebuild_fallback_count += 1
+                self._record_fallback(
+                    "map_rebuild",
+                    self.map_rebuild_backend,
+                    "cpu_scipy",
+                    f"{type(exc).__name__}: {exc}",
+                )
+        self._record_backend_actual("map_rebuild", "cpu_scipy")
         return patch_scores_to_anomaly_maps(
             patch_scores,
             grid_hw=grid_hw,
@@ -599,8 +710,10 @@ class PatchCoreInferEngine:
     ) -> dict[str, tuple[np.ndarray, dict]]:
         crops: dict[str, tuple[np.ndarray, dict]] = {}
         amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
-        use_torch_aux = self._use_torch_aux_maps()
         photometric_cfg = amap_cfg.get("photometric", {})
+        small_cfg = amap_cfg.get("small_contrast", {})
+        aux_enabled = bool(photometric_cfg.get("enabled", False) or small_cfg.get("enabled", False))
+        use_torch_aux = self._use_torch_aux_maps() if aux_enabled else False
         if photometric_cfg.get("enabled", False):
             with profiler.measure("aux_photometric"):
                 if use_torch_aux:
@@ -618,10 +731,17 @@ class PatchCoreInferEngine:
                             ),
                             photometric_cfg,
                         )
-                    except Exception:
+                        self._record_backend_actual("aux_map", self.aux_map_backend)
+                    except Exception as exc:
                         if not self.aux_map_fallback_on_error:
                             raise
                         self.aux_map_fallback_count += 1
+                        self._record_fallback(
+                            "aux_map",
+                            self.aux_map_backend,
+                            "cv2",
+                            f"{type(exc).__name__}: {exc}",
+                        )
                 if "photometric" not in crops:
                     crops["photometric"] = (
                         photometric_anomaly_crop(
@@ -635,7 +755,6 @@ class PatchCoreInferEngine:
                         ),
                         photometric_cfg,
                     )
-        small_cfg = amap_cfg.get("small_contrast", {})
         if small_cfg.get("enabled", False):
             with profiler.measure("aux_small_contrast"):
                 if use_torch_aux:
@@ -653,10 +772,17 @@ class PatchCoreInferEngine:
                             ),
                             small_cfg,
                         )
-                    except Exception:
+                        self._record_backend_actual("aux_map", self.aux_map_backend)
+                    except Exception as exc:
                         if not self.aux_map_fallback_on_error:
                             raise
                         self.aux_map_fallback_count += 1
+                        self._record_fallback(
+                            "aux_map",
+                            self.aux_map_backend,
+                            "cv2",
+                            f"{type(exc).__name__}: {exc}",
+                        )
                 if "small_contrast" not in crops:
                     crops["small_contrast"] = (
                         small_contrast_anomaly_crop(
@@ -685,6 +811,32 @@ class PatchCoreInferEngine:
             crop, cfg = crops["small_contrast"]
             fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "small_contrast")
         return fused
+
+    def dark_blob_supplement_proposals(
+        self,
+        gray: np.ndarray,
+        roi: ValidROI,
+        postprocess_cfg: dict,
+    ) -> list[Proposal]:
+        fallback_events: list[dict[str, object]] = []
+        proposals = dark_blob_supplement_proposals(
+            gray,
+            roi,
+            postprocess_cfg,
+            fallback_events=fallback_events,
+        )
+        if fallback_events:
+            self.dark_blob_fallback_count += len(fallback_events)
+            for event in fallback_events:
+                self._record_fallback(
+                    "dark_blob",
+                    str(event.get("requested", self.dark_blob_backend)),
+                    str(event.get("actual", "cv2")),
+                    str(event.get("reason", "")),
+                )
+        else:
+            self._record_backend_actual("dark_blob", self.dark_blob_backend)
+        return proposals
 
     def _risk_intervals_from_maps(
         self,
@@ -810,12 +962,17 @@ class PatchCoreInferEngine:
         self.last_tile_stats = {
             "strategy": strategy,
             "knn_backend": self.knn_backend,
+            "knn_backend_actual": self._actual_backend("knn", self.knn_backend),
             "knn_fallback_backend": self.knn_fallback_backend,
             "knn_fallback_count": int(self.knn_fallback_count),
             "map_rebuild_backend": self.map_rebuild_backend,
+            "map_rebuild_backend_actual": self._actual_backend("map_rebuild", self.map_rebuild_backend),
             "map_rebuild_fallback_count": int(self.map_rebuild_fallback_count),
             "aux_map_backend": self.aux_map_backend,
+            "aux_map_backend_actual": self._actual_backend("aux_map", self.aux_map_backend),
             "aux_map_fallback_count": int(self.aux_map_fallback_count),
+            "fallback_count": int(self.backend_observability()["fallback_count"]),
+            "fallback_reasons": self.backend_observability()["fallback_reasons"],
             "roi_xyxy": roi.as_xyxy(),
             "risk_intervals": [list(item) for item in risk_intervals],
             "scales": scale_stats,
@@ -970,7 +1127,7 @@ def infer_one_image(
     post_profiler = StageProfiler(profile_enabled)
     proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=post_profiler)
     with post_profiler.measure("dark_blob"):
-        dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+        dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
     if dark_blob_proposals:
         proposals = combine_with_supplement_proposals(
             proposals,
@@ -979,6 +1136,7 @@ def infer_one_image(
             profiler=post_profiler,
         )
     timing = merge_stage_timings_ms(timing, post_profiler.snapshot_ms())
+    engine.last_tile_stats.update(engine.backend_observability())
 
     image_id = image_path.stem
     proposal_cfg = cfg.postprocess["proposal"]
@@ -1088,6 +1246,7 @@ def run_infer_folder(
             "memory_metadata": _memory_meta_for_json(meta),
             "image_count": len(paths),
             "proposal_rows": len(rows),
+            **engine.backend_observability(speed_sensitive=False),
         },
     )
     (out_dir / "logs").mkdir(parents=True, exist_ok=True)
@@ -1128,6 +1287,7 @@ def run_infer_image(
             "memory_embedding_dim": int(memory.shape[1]),
             "memory_metadata": _memory_meta_for_json(meta),
             "proposal_rows": len(rows),
+            **engine.backend_observability(speed_sensitive=False),
         },
     )
     (out_dir / "logs").mkdir(parents=True, exist_ok=True)

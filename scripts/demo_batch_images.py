@@ -242,6 +242,7 @@ def main() -> None:
     write_jsonl(manifest_path, rows)
     infer_seconds = time.perf_counter() - infer_started
     proposal_count = sum(item["proposal_count"] for item in per_image)
+    backend_observability = engine.backend_observability(speed_sensitive=False)
     done_line("候选推理", infer_seconds, f"images={len(image_paths)}, proposals={proposal_count}")
 
     write_run_metadata(
@@ -260,6 +261,7 @@ def main() -> None:
             "memory_metadata_keys": sorted(k for k in memory_meta if k != "memory"),
             "image_count": len(image_paths),
             "proposal_rows": len(rows),
+            **backend_observability,
         },
     )
 
@@ -349,6 +351,7 @@ def main() -> None:
         "dark_blob_trigger_enabled": bool(
             cfg.postprocess.get("dark_blob", {}).get("trigger", {}).get("enabled", False)
         ),
+        **backend_observability,
         "model_load_seconds": round(load_seconds, 3),
         "warmup_seconds": round(warmup_seconds, 3),
         "infer_images_seconds": round(infer_seconds, 3),
