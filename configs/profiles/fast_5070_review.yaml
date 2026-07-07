@@ -1,0 +1,114 @@
+runtime:
+  mode: "review"
+  profile_timing: false
+  feature_backend: "tensorrt"
+  trt_512_engine: "artifacts/trt/steelad_embed_512_fp16.engine"
+  trt_768_engine: "artifacts/trt/steelad_embed_768_fp16.engine"
+  trt_fallback_on_error: true
+  compare_trt_pytorch: false
+  aux_map_backend: "torch"
+  aux_map_fallback_on_error: true
+
+hardware:
+  num_workers: 4
+
+tiling:
+  strategy: "full_dual_scale"
+
+patchcore:
+  memory_bank:
+    coreset_ratio: 0.03
+    max_memory_vectors: 250000
+  knn:
+    k: 1
+    backend: "fp16_gemm_stream_top1"
+    fallback_backend: "normalized_gemm"
+    fallback_on_error: true
+    memory_dtype: "fp16"
+    chunk_query: 8192
+    chunk_memory: 2048
+    query_block: 8192
+    memory_block: 2048
+  anomaly_map:
+    rebuild_backend: "gpu_fused"
+    fallback_on_error: true
+    photometric:
+      enabled: true
+      gaussian_sigma: 31.0
+      dark_weight: 1.0
+      bright_weight: 0.6
+      low_quantile: 0.5
+      high_quantile: 0.995
+      fuse_weight: 0.8
+      fuse: "max"
+    small_contrast:
+      enabled: true
+      kernel_px: 17
+      dark_weight: 0.8
+      bright_weight: 1.0
+      low_quantile: 0.5
+      high_quantile: 0.995
+      fuse_weight: 0.4
+      fuse: "max"
+
+postprocess:
+  threshold:
+    global_quantile: 0.980
+    high_quantile: 0.999
+    min_score: 0.15
+  connected_components:
+    min_area_px: 8
+    min_width_px: 2
+    min_height_px: 2
+    max_area_ratio: 0.25
+    max_aspect_ratio: 80.0
+    min_mean_score: 0.20
+    min_peak_score: 0.25
+    morph_close_px: 0
+    morph_dilate_px: 9
+    border_exclusion_px: 0
+    roi_border_exclusion_px: 8
+    invalid_roi_overlap_max: 0.0
+  dark_blob:
+    enabled: true
+    backend: "torch"
+    backend_fallback_on_error: true
+    trigger:
+      enabled: true
+      downsample_max_side: 512
+    background_sigma: 31.0
+    contrast_quantile: 0.99
+    min_contrast: 18.0
+    min_area_px: 24
+    min_width_px: 4
+    min_height_px: 4
+    max_area_ratio: 0.05
+    max_aspect_ratio: 20.0
+    min_fill_ratio: 0.08
+    min_mean_contrast: 18.0
+    min_peak_contrast: 18.0
+    morph_open_px: 0
+    morph_close_px: 9
+    bbox_padding_px: 0
+    suppress_base_overlap_min: 0.75
+  proposal:
+    padding_px: 48
+    adaptive_padding:
+      enabled: true
+      small_long_side_px: 32
+      small_padding_px: 16
+      large_long_side_px: 96
+      large_padding_px: 80
+    max_proposals_per_image: 80
+    nms_iou: 0.30
+    keep_empty_record: true
+  outputs:
+    save_crops: true
+    save_masks: true
+    save_heatmaps: true
+    save_overlay: true
+
+classifier_bridge:
+  enabled: true
+  input_mode: "in_memory"
+  batch_size: 128
