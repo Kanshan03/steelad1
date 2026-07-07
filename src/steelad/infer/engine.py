@@ -10,7 +10,13 @@ from PIL import Image, ImageDraw
 from steelad.config import Config
 from steelad.data.image_io import gray_to_rgb, load_gray, save_gray, save_rgb
 from steelad.data.roi import ValidROI, detect_valid_roi
-from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
+from steelad.data.tiling import (
+    extract_tile,
+    filter_tiles_by_x_intervals,
+    generate_horizontal_tiles,
+    merge_anomaly_tiles,
+    merge_x_intervals,
+)
 from steelad.data.transforms import IMAGENET_MEAN, IMAGENET_STD
 from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
 from steelad.models.embedding_backend import (
@@ -34,6 +40,7 @@ from steelad.postprocess.proposals import (
     dark_blob_supplement_proposals,
     proposals_from_anomaly_map,
 )
+from steelad.utils.array_stats import linear_quantile
 from steelad.utils.jsonl import write_jsonl
 from steelad.utils.metadata import file_sha256, write_run_metadata
 from steelad.utils.profiling import StageProfiler, merge_stage_timings_ms, normalize_stage_timing_ms
@@ -107,6 +114,118 @@ def _fuse_auxiliary_crop(
         target += auxiliary_crop
         return fused
     raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
+
+
+def _scale_key(scale: dict) -> str:
+    name = str(scale.get("name", "")).strip().lower().replace("_", "x")
+    if name in {"512", "512x512"}:
+        return "512x512"
+    if name in {"768", "768x512", "512x768"}:
+        return "768x512"
+    tile_wh = scale.get("tile_wh")
+    if isinstance(tile_wh, (list, tuple)) and tile_wh:
+        tile_w = int(tile_wh[0])
+        if tile_w == 512:
+            return "512x512"
+        if tile_w == 768:
+            return "768x512"
+    return name
+
+
+def _canonical_tile_strategy(strategy: str | None) -> str:
+    text = str(strategy or "full_dual_scale").strip().lower().replace("-", "_")
+    aliases = {
+        "baseline": "full_dual_scale",
+        "dual": "full_dual_scale",
+        "dual_full": "full_dual_scale",
+        "full": "full_dual_scale",
+        "full_dual": "full_dual_scale",
+        "a0": "full_dual_scale",
+        "512": "only_512",
+        "512_only": "only_512",
+        "a1": "only_512",
+        "768": "only_768",
+        "768_only": "only_768",
+        "a2": "only_768",
+        "a3": "refine_512_768",
+        "512_full_768_refine": "refine_512_768",
+        "refine": "refine_512_768",
+        "a4": "gray_prefilter_dual",
+        "gray_prefilter": "gray_prefilter_dual",
+    }
+    return aliases.get(text, text)
+
+
+def _risk_crop_to_intervals(
+    risk_crop: np.ndarray,
+    roi: ValidROI,
+    image_width: int,
+    cfg: dict,
+) -> list[tuple[int, int]]:
+    if risk_crop.size == 0:
+        return []
+
+    column_scores = np.asarray(risk_crop, dtype=np.float32).max(axis=0)
+    if column_scores.size == 0:
+        return []
+    quantile = float(cfg.get("risk_column_quantile", cfg.get("column_quantile", 0.90)))
+    min_score = float(cfg.get("risk_min_score", cfg.get("min_score", 0.10)))
+    threshold = max(min_score, linear_quantile(column_scores, quantile))
+    mask = column_scores >= threshold
+
+    min_width = max(1, int(cfg.get("min_interval_width_px", 4)))
+    expand = max(0, int(cfg.get("expand_px", 384)))
+    intervals: list[tuple[int, int]] = []
+    start: int | None = None
+    for offset, selected in enumerate(mask.tolist()):
+        if selected and start is None:
+            start = offset
+        elif not selected and start is not None:
+            if offset - start >= min_width:
+                intervals.append((roi.x1 + start - expand, roi.x1 + offset + expand))
+            start = None
+    if start is not None and len(mask) - start >= min_width:
+        intervals.append((roi.x1 + start - expand, roi.x1 + len(mask) + expand))
+    return merge_x_intervals(intervals, roi.x1, min(roi.x2, image_width))
+
+
+def _full_map_from_roi_crop(shape_hw: tuple[int, int], roi: ValidROI, crop: np.ndarray) -> np.ndarray:
+    out = np.zeros(shape_hw, dtype=np.float32)
+    if crop.size:
+        out[roi.y1 : roi.y2, roi.x1 : roi.x2] = crop
+    return out
+
+
+def _gray_risk_crop(gray: np.ndarray, roi: ValidROI, cfg: dict) -> np.ndarray:
+    crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2].astype(np.float32)
+    if crop.size == 0:
+        return crop
+
+    sigma = float(cfg.get("background_sigma", 31.0))
+    if sigma > 0:
+        background = cv2.GaussianBlur(
+            crop,
+            (0, 0),
+            sigmaX=sigma,
+            sigmaY=sigma,
+            borderType=cv2.BORDER_REFLECT101,
+        )
+    else:
+        background = crop
+    residual = np.abs(crop - background).astype(np.float32)
+
+    kernel_px = max(3, int(cfg.get("small_kernel_px", 17)))
+    kernel_px += 1 - kernel_px % 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_px, kernel_px))
+    bright = cv2.morphologyEx(crop, cv2.MORPH_TOPHAT, kernel)
+    dark = cv2.morphologyEx(crop, cv2.MORPH_BLACKHAT, kernel)
+    residual = np.maximum(residual, np.maximum(bright, dark)).astype(np.float32)
+
+    if residual.size == 0:
+        return residual
+    lo = linear_quantile(residual, float(cfg.get("low_quantile", 0.50)))
+    hi = linear_quantile(residual, float(cfg.get("high_quantile", 0.995)))
+    return np.maximum((residual - lo) / max(hi - lo, 1e-6), 0.0).astype(np.float32)
 
 
 class _TileTensorBatchBuffers:
@@ -201,6 +320,7 @@ class PatchCoreInferEngine:
             pin_memory=bool(cfg.hardware.pin_memory),
         )
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
+        self.last_tile_stats: dict[str, object] = {}
 
     def _build_feature_backend(self):
         pytorch_backend = PyTorchEmbeddingBackend(
@@ -248,6 +368,187 @@ class PatchCoreInferEngine:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
 
+    def _tile_strategy(self) -> str:
+        return _canonical_tile_strategy(self.cfg.tiling.get("strategy", "full_dual_scale"))
+
+    def _scale_by_key(self) -> dict[str, dict]:
+        return {_scale_key(scale): scale for scale in self.cfg.tiling["scales"]}
+
+    def _infer_scale_map(
+        self,
+        gray: np.ndarray,
+        image_hw: tuple[int, int],
+        roi: ValidROI,
+        scale: dict,
+        profiler: StageProfiler,
+        intervals: list[tuple[int, int]] | None = None,
+        interval_filter_cfg: dict | None = None,
+    ) -> tuple[np.ndarray | None, dict[str, object]]:
+        h, w = image_hw
+        tile_wh = tuple(scale["tile_wh"])
+        interval_filter_cfg = interval_filter_cfg or {}
+        with profiler.measure("tile_extract"):
+            all_tiles = generate_horizontal_tiles(
+                image_wh=(w, h),
+                roi=roi,
+                tile_wh=tile_wh,
+                stride_xy=tuple(scale["stride_xy"]),
+                scale_name=scale["name"],
+            )
+            tiles = (
+                filter_tiles_by_x_intervals(
+                    all_tiles,
+                    intervals,
+                    min_overlap_px=int(
+                        interval_filter_cfg.get(
+                            "interval_min_overlap_px",
+                            self.cfg.tiling.get("interval_min_overlap_px", 1),
+                        )
+                    ),
+                    mode=str(
+                        interval_filter_cfg.get(
+                            "interval_match",
+                            self.cfg.tiling.get("interval_match", "overlap"),
+                        )
+                    ),
+                )
+                if intervals is not None
+                else all_tiles
+            )
+            tile_grays = [
+                extract_tile(gray, tile, tile_wh, self.cfg.tiling.get("pad_mode", "reflect")) for tile in tiles
+            ]
+
+        scale_stats: dict[str, object] = {
+            "scale": str(scale["name"]),
+            "tile_wh": [int(tile_wh[0]), int(tile_wh[1])],
+            "stride_xy": [int(scale["stride_xy"][0]), int(scale["stride_xy"][1])],
+            "available_tiles": len(all_tiles),
+            "selected_tiles": len(tiles),
+            "skipped_tiles": max(0, len(all_tiles) - len(tiles)),
+            "intervals": [list(item) for item in intervals] if intervals is not None else None,
+            "tile_x1": [int(tile.x1) for tile in tiles],
+        }
+        if not tiles:
+            return None, scale_stats
+
+        tile_maps: list[np.ndarray] = []
+        max_batch_tiles = int(self.cfg.tiling.get("max_batch_tiles_per_scale") or len(tiles))
+        max_batch_tiles = max(1, max_batch_tiles)
+        for start in range(0, len(tiles), max_batch_tiles):
+            batch_grays = tile_grays[start : start + max_batch_tiles]
+            with profiler.measure("tensor_preprocess"):
+                buffer_record, cpu_x = self._tile_tensor_buffers.prepare_cpu(
+                    batch_grays,
+                    scale_name=str(scale["name"]),
+                    tile_wh=tile_wh,
+                    max_batch=max_batch_tiles,
+                )
+            with profiler.measure("h2d"):
+                x = self._tile_tensor_buffers.to_device(buffer_record, cpu_x)
+            embeddings = self.feature_backend.infer_embeddings(
+                x,
+                scale_name=str(scale["name"]),
+                profiler=profiler,
+            )
+            batch_size, patch_count, embedding_dim = embeddings.shape
+            grid_hw = patch_grid_shape_from_image_hw((tile_wh[1], tile_wh[0]))
+            if grid_hw[0] * grid_hw[1] != patch_count:
+                raise ValueError(
+                    f"Embedding patch count mismatch for scale={scale['name']}: "
+                    f"patch_count={patch_count}, grid_hw={grid_hw}"
+                )
+            with profiler.measure("knn"):
+                dist, _idx = knn_l2_scores(
+                    embeddings.reshape(batch_size * patch_count, embedding_dim),
+                    self.memory,
+                    memory_t=self.memory_t,
+                    **self.knn_cfg,
+                )
+                patch_scores = dist[:, 0].reshape(batch_size, patch_count)
+            with profiler.measure("map_interpolate"):
+                tile_maps.extend(
+                    patch_scores_to_anomaly_maps(
+                        patch_scores,
+                        grid_hw=grid_hw,
+                        out_hw=(tile_wh[1], tile_wh[0]),
+                        gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
+                    )
+                )
+        with profiler.measure("map_merge"):
+            scale_map = merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
+        return scale_map, scale_stats
+
+    def _auxiliary_crops(
+        self,
+        gray: np.ndarray,
+        roi: ValidROI,
+        profiler: StageProfiler,
+    ) -> dict[str, tuple[np.ndarray, dict]]:
+        crops: dict[str, tuple[np.ndarray, dict]] = {}
+        amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
+        photometric_cfg = amap_cfg.get("photometric", {})
+        if photometric_cfg.get("enabled", False):
+            with profiler.measure("aux_photometric"):
+                crops["photometric"] = (
+                    photometric_anomaly_crop(
+                        gray,
+                        roi,
+                        gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
+                        dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
+                        bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
+                        low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
+                        high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
+                    ),
+                    photometric_cfg,
+                )
+        small_cfg = amap_cfg.get("small_contrast", {})
+        if small_cfg.get("enabled", False):
+            with profiler.measure("aux_small_contrast"):
+                crops["small_contrast"] = (
+                    small_contrast_anomaly_crop(
+                        gray,
+                        roi,
+                        kernel_px=int(small_cfg.get("kernel_px", 17)),
+                        dark_weight=float(small_cfg.get("dark_weight", 0.8)),
+                        bright_weight=float(small_cfg.get("bright_weight", 1.0)),
+                        low_quantile=float(small_cfg.get("low_quantile", 0.5)),
+                        high_quantile=float(small_cfg.get("high_quantile", 0.995)),
+                    ),
+                    small_cfg,
+                )
+        return crops
+
+    def _apply_auxiliary_crops(
+        self,
+        fused: np.ndarray,
+        roi: ValidROI,
+        crops: dict[str, tuple[np.ndarray, dict]],
+    ) -> np.ndarray:
+        if "photometric" in crops:
+            crop, cfg = crops["photometric"]
+            fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "photometric")
+        if "small_contrast" in crops:
+            crop, cfg = crops["small_contrast"]
+            fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "small_contrast")
+        return fused
+
+    def _risk_intervals_from_maps(
+        self,
+        maps: list[np.ndarray],
+        roi: ValidROI,
+        image_width: int,
+        cfg: dict,
+    ) -> list[tuple[int, int]]:
+        if not maps:
+            return []
+        risk = np.maximum.reduce(maps)
+        crop = risk[roi.y1 : roi.y2, roi.x1 : roi.x2]
+        intervals = _risk_crop_to_intervals(crop, roi, image_width, cfg)
+        if not intervals and bool(cfg.get("fallback_full_on_empty", True)):
+            return [(roi.x1, roi.x2)]
+        return intervals
+
     @torch.inference_mode()
     def infer_image_array(
         self,
@@ -262,70 +563,83 @@ class PatchCoreInferEngine:
         with profiler.measure("roi"):
             roi = detect_valid_roi(gray, **self.cfg.roi)
 
+        strategy = self._tile_strategy()
+        scales_by_key = self._scale_by_key()
         scale_maps: list[np.ndarray] = []
-        for scale in self.cfg.tiling["scales"]:
-            tile_wh = tuple(scale["tile_wh"])
-            with profiler.measure("tile_extract"):
-                tiles = generate_horizontal_tiles(
-                    image_wh=(w, h),
-                    roi=roi,
-                    tile_wh=tile_wh,
-                    stride_xy=tuple(scale["stride_xy"]),
-                    scale_name=scale["name"],
-                )
-                tile_grays = [
-                    extract_tile(gray, tile, tile_wh, self.cfg.tiling.get("pad_mode", "reflect")) for tile in tiles
-                ]
-            if not tiles:
-                continue
+        scale_stats: list[dict[str, object]] = []
+        aux_crops: dict[str, tuple[np.ndarray, dict]] | None = None
+        risk_intervals: list[tuple[int, int]] = []
 
-            tile_maps: list[np.ndarray] = []
-            max_batch_tiles = int(self.cfg.tiling.get("max_batch_tiles_per_scale") or len(tiles))
-            max_batch_tiles = max(1, max_batch_tiles)
-            for start in range(0, len(tiles), max_batch_tiles):
-                batch_grays = tile_grays[start : start + max_batch_tiles]
-                with profiler.measure("tensor_preprocess"):
-                    buffer_record, cpu_x = self._tile_tensor_buffers.prepare_cpu(
-                        batch_grays,
-                        scale_name=str(scale["name"]),
-                        tile_wh=tile_wh,
-                        max_batch=max_batch_tiles,
-                    )
-                with profiler.measure("h2d"):
-                    x = self._tile_tensor_buffers.to_device(buffer_record, cpu_x)
-                embeddings = self.feature_backend.infer_embeddings(
-                    x,
-                    scale_name=str(scale["name"]),
-                    profiler=profiler,
+        if strategy in {"full_dual_scale", "only_512", "only_768", "gray_prefilter_dual"}:
+            if strategy == "only_512":
+                selected_keys = ["512x512"]
+            elif strategy == "only_768":
+                selected_keys = ["768x512"]
+            else:
+                selected_keys = [_scale_key(scale) for scale in self.cfg.tiling["scales"]]
+
+            intervals = None
+            prefilter_cfg: dict[str, object] = {}
+            if strategy == "gray_prefilter_dual":
+                prefilter_cfg = dict(self.cfg.tiling.get("prefilter", {}))
+                gray_risk = _gray_risk_crop(gray, roi, prefilter_cfg)
+                risk_intervals = _risk_crop_to_intervals(gray_risk, roi, w, prefilter_cfg)
+                if not risk_intervals and bool(prefilter_cfg.get("fallback_full_on_empty", True)):
+                    risk_intervals = [(roi.x1, roi.x2)]
+                intervals = risk_intervals
+
+            for key in selected_keys:
+                scale = scales_by_key.get(key)
+                if scale is None:
+                    continue
+                scale_map, stats = self._infer_scale_map(
+                    gray,
+                    (h, w),
+                    roi,
+                    scale,
+                    profiler,
+                    intervals=intervals,
+                    interval_filter_cfg=prefilter_cfg,
                 )
-                batch_size, patch_count, embedding_dim = embeddings.shape
-                grid_hw = patch_grid_shape_from_image_hw((tile_wh[1], tile_wh[0]))
-                if grid_hw[0] * grid_hw[1] != patch_count:
-                    raise ValueError(
-                        f"Embedding patch count mismatch for scale={scale['name']}: "
-                        f"patch_count={patch_count}, grid_hw={grid_hw}"
-                    )
-                with profiler.measure("knn"):
-                    dist, _idx = knn_l2_scores(
-                        embeddings.reshape(batch_size * patch_count, embedding_dim),
-                        self.memory,
-                        memory_t=self.memory_t,
-                        **self.knn_cfg,
-                    )
-                    patch_scores = dist[:, 0].reshape(batch_size, patch_count)
-                with profiler.measure("map_interpolate"):
-                    tile_maps.extend(
-                        patch_scores_to_anomaly_maps(
-                            patch_scores,
-                            grid_hw=grid_hw,
-                            out_hw=(tile_wh[1], tile_wh[0]),
-                            gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
-                        )
-                    )
-            with profiler.measure("map_merge"):
-                scale_maps.append(
-                    merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
-                )
+                scale_stats.append(stats)
+                if scale_map is not None:
+                    scale_maps.append(scale_map)
+        elif strategy == "refine_512_768":
+            scale_512 = scales_by_key.get("512x512")
+            scale_768 = scales_by_key.get("768x512")
+            if scale_512 is None or scale_768 is None:
+                raise ValueError("refine_512_768 requires both 512x512 and 768x512 tiling scales")
+
+            scale_map_512, stats_512 = self._infer_scale_map(gray, (h, w), roi, scale_512, profiler)
+            scale_stats.append(stats_512)
+            if scale_map_512 is not None:
+                scale_maps.append(scale_map_512)
+
+            refine_cfg = dict(self.cfg.tiling.get("refine", {}))
+            risk_maps: list[np.ndarray] = []
+            if scale_map_512 is not None:
+                risk_maps.append(robust_normalize_map(scale_map_512))
+            if bool(refine_cfg.get("use_auxiliary", True)):
+                aux_crops = self._auxiliary_crops(gray, roi, profiler)
+                if "photometric" in aux_crops:
+                    risk_maps.append(_full_map_from_roi_crop((h, w), roi, aux_crops["photometric"][0]))
+                if "small_contrast" in aux_crops:
+                    risk_maps.append(_full_map_from_roi_crop((h, w), roi, aux_crops["small_contrast"][0]))
+            risk_intervals = self._risk_intervals_from_maps(risk_maps, roi, w, refine_cfg)
+            scale_map_768, stats_768 = self._infer_scale_map(
+                gray,
+                (h, w),
+                roi,
+                scale_768,
+                profiler,
+                intervals=risk_intervals,
+                interval_filter_cfg=refine_cfg,
+            )
+            scale_stats.append(stats_768)
+            if scale_map_768 is not None:
+                scale_maps.append(scale_map_768)
+        else:
+            raise ValueError(f"Unsupported tiling.strategy: {strategy}")
 
         with profiler.measure("map_merge"):
             if not scale_maps:
@@ -333,33 +647,18 @@ class PatchCoreInferEngine:
             else:
                 fused = np.maximum.reduce(scale_maps)
                 fused = robust_normalize_map(fused)
-        amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
-        photometric_cfg = amap_cfg.get("photometric", {})
-        if photometric_cfg.get("enabled", False):
-            with profiler.measure("aux_photometric"):
-                photo = photometric_anomaly_crop(
-                    gray,
-                    roi,
-                    gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
-                    dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
-                    bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
-                    low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
-                    high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
-                )
-                fused = _fuse_auxiliary_crop(fused, photo, roi, photometric_cfg, "photometric")
-        small_cfg = amap_cfg.get("small_contrast", {})
-        if small_cfg.get("enabled", False):
-            with profiler.measure("aux_small_contrast"):
-                small = small_contrast_anomaly_crop(
-                    gray,
-                    roi,
-                    kernel_px=int(small_cfg.get("kernel_px", 17)),
-                    dark_weight=float(small_cfg.get("dark_weight", 0.8)),
-                    bright_weight=float(small_cfg.get("bright_weight", 1.0)),
-                    low_quantile=float(small_cfg.get("low_quantile", 0.5)),
-                    high_quantile=float(small_cfg.get("high_quantile", 0.995)),
-                )
-                fused = _fuse_auxiliary_crop(fused, small, roi, small_cfg, "small_contrast")
+        if aux_crops is None:
+            aux_crops = self._auxiliary_crops(gray, roi, profiler)
+        fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
+        self.last_tile_stats = {
+            "strategy": strategy,
+            "roi_xyxy": roi.as_xyxy(),
+            "risk_intervals": [list(item) for item in risk_intervals],
+            "scales": scale_stats,
+            "total_available_tiles": int(sum(int(item["available_tiles"]) for item in scale_stats)),
+            "total_selected_tiles": int(sum(int(item["selected_tiles"]) for item in scale_stats)),
+            "total_skipped_tiles": int(sum(int(item["skipped_tiles"]) for item in scale_stats)),
+        }
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
         timing = profiler.snapshot_ms()

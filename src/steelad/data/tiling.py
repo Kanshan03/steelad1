@@ -111,3 +111,58 @@ def merge_anomaly_tiles(
         out[tile.y1 : tile.y2, tile.x1 : tile.x2] += amap[:th, :tw]
         count[tile.y1 : tile.y2, tile.x1 : tile.x2] += 1
     return out / np.maximum(count, 1.0)
+
+
+def merge_x_intervals(
+    intervals: list[tuple[int, int]],
+    x_min: int,
+    x_max: int,
+) -> list[tuple[int, int]]:
+    if x_max <= x_min:
+        return []
+    clipped = []
+    for start, end in intervals:
+        start = max(int(x_min), int(start))
+        end = min(int(x_max), int(end))
+        if end > start:
+            clipped.append((start, end))
+    if not clipped:
+        return []
+
+    clipped.sort()
+    merged = [clipped[0]]
+    for start, end in clipped[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def filter_tiles_by_x_intervals(
+    tiles: list[Tile],
+    intervals: list[tuple[int, int]],
+    min_overlap_px: int = 1,
+    mode: str = "overlap",
+) -> list[Tile]:
+    if not intervals:
+        return []
+    min_overlap_px = max(1, int(min_overlap_px))
+    mode = str(mode).lower()
+    if mode not in {"overlap", "center"}:
+        raise ValueError(f"Unsupported interval tile filter mode: {mode}")
+    out: list[Tile] = []
+    for tile in tiles:
+        for start, end in intervals:
+            if mode == "center":
+                center = (tile.x1 + tile.x2) * 0.5
+                if int(start) <= center <= int(end):
+                    out.append(tile)
+                    break
+                continue
+            overlap = min(tile.x2, int(end)) - max(tile.x1, int(start))
+            if overlap >= min_overlap_px:
+                out.append(tile)
+                break
+    return out

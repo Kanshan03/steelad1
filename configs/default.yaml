@@ -47,6 +47,7 @@ roi:
 
 tiling:
   enabled: true
+  strategy: "full_dual_scale"  # full_dual_scale | only_512 | only_768 | refine_512_768 | gray_prefilter_dual
   scales:
     - name: "512x512"
       tile_wh: [512, 512]
@@ -56,6 +57,26 @@ tiling:
       stride_xy: [512, 512]
   pad_mode: "reflect"
   fuse: "max"
+  refine:
+    risk_column_quantile: 0.90
+    risk_min_score: 0.10
+    min_interval_width_px: 4
+    expand_px: 384
+    interval_match: "overlap"
+    interval_min_overlap_px: 192
+    use_auxiliary: true
+    fallback_full_on_empty: true
+  prefilter:
+    risk_column_quantile: 0.88
+    risk_min_score: 0.10
+    min_interval_width_px: 4
+    expand_px: 512
+    interval_match: "center"
+    background_sigma: 31.0
+    small_kernel_px: 17
+    low_quantile: 0.50
+    high_quantile: 0.995
+    fallback_full_on_empty: true
 
 model:
   backbone: "wide_resnet50_2"

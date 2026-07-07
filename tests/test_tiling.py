@@ -1,7 +1,13 @@
 import numpy as np
 
 from steelad.data.roi import ValidROI
-from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
+from steelad.data.tiling import (
+    extract_tile,
+    filter_tiles_by_x_intervals,
+    generate_horizontal_tiles,
+    merge_anomaly_tiles,
+    merge_x_intervals,
+)
 
 
 def test_generate_horizontal_tiles_covers_roi_end():
@@ -26,3 +32,20 @@ def test_merge_anomaly_tiles_max():
     out = merge_anomaly_tiles(maps, tiles, (512, 1024), fuse="max")
     assert out[:, :512].max() == 1
     assert out[:, 512:].max() == 2
+
+
+def test_merge_x_intervals_clips_and_merges():
+    intervals = merge_x_intervals([(-20, 50), (40, 80), (200, 250)], x_min=0, x_max=220)
+    assert intervals == [(0, 80), (200, 220)]
+
+
+def test_filter_tiles_by_x_intervals():
+    tiles = generate_horizontal_tiles((1536, 512), ValidROI(0, 0, 1536, 512), (512, 512), (512, 512), "s")
+    selected = filter_tiles_by_x_intervals(tiles, [(700, 900)])
+    assert [tile.x1 for tile in selected] == [512]
+
+
+def test_filter_tiles_by_x_intervals_center_mode():
+    tiles = generate_horizontal_tiles((1536, 512), ValidROI(0, 0, 1536, 512), (512, 512), (512, 512), "s")
+    selected = filter_tiles_by_x_intervals(tiles, [(700, 900)], mode="center")
+    assert [tile.x1 for tile in selected] == [512]

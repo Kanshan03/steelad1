@@ -12,6 +12,10 @@ param(
     [string]$FeatureBackend = "",
     [string]$Trt512Engine = "artifacts/trt/steelad_embed_512_fp16.engine",
     [string]$Trt768Engine = "artifacts/trt/steelad_embed_768_fp16.engine",
+    [ValidateSet("", "full_dual_scale", "only_512", "only_768", "refine_512_768", "gray_prefilter_dual")]
+    [string]$TileStrategy = "",
+    [int]$Tile512Stride = 0,
+    [int]$Tile768Stride = 0,
     [switch]$NoTrtFallback,
     [switch]$OpenResult,
     [switch]$KeepExtraOutputs
@@ -95,6 +99,15 @@ if ($FeatureBackend -in @("tensorrt", "compare")) {
         "--trt-512-engine", $Trt512Engine,
         "--trt-768-engine", $Trt768Engine
     )
+}
+if (-not [string]::IsNullOrWhiteSpace($TileStrategy)) {
+    $Arguments += @("--tile-strategy", $TileStrategy)
+}
+if ($Tile512Stride -gt 0) {
+    $Arguments += @("--tile-512-stride", "$Tile512Stride")
+}
+if ($Tile768Stride -gt 0) {
+    $Arguments += @("--tile-768-stride", "$Tile768Stride")
 }
 if ($NoTrtFallback) {
     $Arguments += "--no-trt-fallback"

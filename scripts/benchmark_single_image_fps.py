@@ -107,6 +107,23 @@ def _proposal_postprocess(cfg, gray, amap, roi_xyxy: list[int], profile_timing: 
     return len(proposals), profiler.snapshot_ms()
 
 
+def _apply_tiling_cli_overrides(cfg, args: argparse.Namespace) -> None:
+    if args.tile_strategy is not None:
+        cfg.tiling["strategy"] = args.tile_strategy
+    stride_overrides = {
+        "512x512": args.tile_512_stride,
+        "768x512": args.tile_768_stride,
+    }
+    for scale in cfg.tiling.get("scales", []):
+        name = str(scale.get("name", "")).lower()
+        tile_w = int(scale.get("tile_wh", [0])[0])
+        key = "512x512" if tile_w == 512 or name in {"512", "512x512"} else None
+        if tile_w == 768 or name in {"768", "768x512", "512x768"}:
+            key = "768x512"
+        if key and stride_overrides[key] is not None:
+            scale["stride_xy"] = [int(stride_overrides[key]), int(scale["stride_xy"][1])]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark warm single-image SteelAD FPS.")
     parser.add_argument("--config", default="configs/default.yaml")
@@ -122,6 +139,13 @@ def main() -> None:
     parser.add_argument("--trt-512-engine", default=None)
     parser.add_argument("--trt-768-engine", default=None)
     parser.add_argument("--no-trt-fallback", action="store_true")
+    parser.add_argument(
+        "--tile-strategy",
+        choices=["full_dual_scale", "only_512", "only_768", "refine_512_768", "gray_prefilter_dual"],
+        default=None,
+    )
+    parser.add_argument("--tile-512-stride", type=int, default=None)
+    parser.add_argument("--tile-768-stride", type=int, default=None)
     parser.add_argument("--output", default="runs/demo_1002_fps/benchmark_fps.json")
     parser.add_argument("--stage-profile-output", default=None)
     parser.add_argument("--quiet", action="store_true", help="Only print the concise FPS summary.")
@@ -137,6 +161,7 @@ def main() -> None:
         cfg.runtime["trt_768_engine"] = args.trt_768_engine
     if args.no_trt_fallback:
         cfg.runtime["trt_fallback_on_error"] = False
+    _apply_tiling_cli_overrides(cfg, args)
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     _sync()
@@ -215,6 +240,9 @@ def main() -> None:
         "memory_embedding_dim": int(memory.shape[1]),
         "memory_metadata_keys": sorted(k for k in memory_meta if k != "memory"),
         "feature_backend": cfg.runtime.get("feature_backend", "pytorch"),
+        "tile_strategy": cfg.tiling.get("strategy", "full_dual_scale"),
+        "tile_scales": cfg.tiling.get("scales", []),
+        "last_tile_stats": engine.last_tile_stats,
         "trt_fallback_on_error": bool(cfg.runtime.get("trt_fallback_on_error", True)),
         "proposal_count": int(proposal_count),
         "core_anomaly_map": map_stats,
