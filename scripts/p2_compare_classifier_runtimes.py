@@ -20,18 +20,32 @@ def _load_model(classifier_cfg: dict[str, Any]) -> tuple[torch.nn.Module, list[s
 
     checkpoint_path = Path(classifier_cfg["model_path"])
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    architecture = classifier_cfg.get("model_architecture") or payload.get("model_name")
-    if not architecture:
-        raise ValueError("Classifier checkpoint does not provide model architecture")
-    class_names = _load_class_names(classifier_cfg.get("class_names_path"), payload)
-    input_size = classifier_cfg.get("input_size") or payload.get("input_size") or [224, 224]
+    class_names = _load_class_names(
+        classifier_cfg.get("class_names_path"),
+        payload if isinstance(payload, dict) else None,
+    )
+    if bool(classifier_cfg.get("use_full_model", False)):
+        if not isinstance(payload, torch.nn.Module):
+            raise ValueError("use_full_model=True expects torch.load(model_path) to return an nn.Module")
+        model = payload
+        payload_input_size = None
+        mean_values = classifier_cfg.get("mean")
+        std_values = classifier_cfg.get("std")
+    else:
+        architecture = classifier_cfg.get("model_architecture") or payload.get("model_name")
+        if not architecture:
+            raise ValueError("Classifier checkpoint does not provide model architecture")
+        model = timm.create_model(architecture, pretrained=False, num_classes=len(class_names))
+        model.load_state_dict(_checkpoint_state_dict(payload), strict=True)
+        payload_input_size = payload.get("input_size")
+        mean_values = payload.get("mean")
+        std_values = payload.get("std")
+    input_size = classifier_cfg.get("input_size") or payload_input_size or [224, 224]
     if isinstance(input_size, int):
         input_size = [input_size, input_size]
     input_hw = (int(input_size[0]), int(input_size[1]))
-    model = timm.create_model(architecture, pretrained=False, num_classes=len(class_names))
-    model.load_state_dict(_checkpoint_state_dict(payload), strict=True)
-    mean = torch.tensor(payload.get("mean") or [0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
-    std = torch.tensor(payload.get("std") or [0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+    mean = torch.tensor(mean_values or [0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(std_values or [0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
     return model.eval(), class_names, input_hw, mean, std
 
 

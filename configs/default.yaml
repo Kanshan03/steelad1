@@ -196,9 +196,10 @@ classifier_bridge:
   class_name: "ImageClassifier"
   factory: "create_classifier_from_checkpoint"
   allow_timm_fallback: true
-  model_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224_best.pt"
-  class_names_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224_classes.json"
+  model_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224.pt"
+  class_names_path: "D:/desktop/steelad/ImageClassifier/maxvit_tiny_tf_224_all_classes.json"
   model_architecture: "maxvit_tiny_tf_224"
+  use_full_model: true
   num_classes: null
   device: "cuda"
   input_size: [224, 224]

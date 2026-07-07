@@ -99,19 +99,31 @@ def _load_classifier_model(classifier_cfg: dict[str, Any]) -> tuple[nn.Module, i
 
     checkpoint_path = Path(classifier_cfg["model_path"])
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    architecture = classifier_cfg.get("model_architecture") or payload.get("model_name")
-    if not architecture:
-        raise ValueError("Classifier checkpoint does not provide model architecture")
-    class_names = _load_class_names(classifier_cfg.get("class_names_path"), payload)
-    input_size = classifier_cfg.get("input_size") or payload.get("input_size") or [224, 224]
+    class_names = _load_class_names(
+        classifier_cfg.get("class_names_path"),
+        payload if isinstance(payload, dict) else None,
+    )
+    if bool(classifier_cfg.get("use_full_model", False)):
+        if not isinstance(payload, nn.Module):
+            raise ValueError("use_full_model=True expects torch.load(model_path) to return an nn.Module")
+        model = payload
+        architecture = classifier_cfg.get("model_architecture") or model.__class__.__name__
+        payload_input_size = None
+    else:
+        architecture = classifier_cfg.get("model_architecture") or payload.get("model_name")
+        if not architecture:
+            raise ValueError("Classifier checkpoint does not provide model architecture")
+        model = timm.create_model(architecture, pretrained=False, num_classes=len(class_names))
+        model.load_state_dict(_checkpoint_state_dict(payload), strict=True)
+        payload_input_size = payload.get("input_size")
+    input_size = classifier_cfg.get("input_size") or payload_input_size or [224, 224]
     if isinstance(input_size, int):
         input_size = [input_size, input_size]
     input_hw = (int(input_size[0]), int(input_size[1]))
-    model = timm.create_model(architecture, pretrained=False, num_classes=len(class_names))
-    model.load_state_dict(_checkpoint_state_dict(payload), strict=True)
     metadata = {
         "architecture": architecture,
         "num_classes": len(class_names),
+        "use_full_model": bool(classifier_cfg.get("use_full_model", False)),
         "class_names_path": classifier_cfg.get("class_names_path"),
         "checkpoint": str(checkpoint_path.resolve()),
         "checkpoint_hash": file_sha256(checkpoint_path),
