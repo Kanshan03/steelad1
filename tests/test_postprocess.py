@@ -8,6 +8,7 @@ from steelad.postprocess.proposals import (
     dark_blob_supplement_proposals,
     proposals_from_anomaly_map,
 )
+from steelad.utils.profiling import StageProfiler
 
 
 def test_bbox_iou():
@@ -35,6 +36,37 @@ def test_proposals_from_anomaly_map():
     proposals = proposals_from_anomaly_map(amap, ValidROI(0, 0, 128, 64), cfg)
     assert len(proposals) == 1
     assert proposals[0].bbox_xyxy == [40, 20, 55, 30]
+
+
+def test_proposals_profile_does_not_change_output():
+    amap = np.zeros((64, 128), dtype=np.float32)
+    amap[20:30, 40:55] = 1.0
+    cfg = {
+        "threshold": {"global_quantile": 0.99, "min_score": 0.2},
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "min_mean_score": 0.5,
+            "min_peak_score": 0.5,
+            "border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+    roi = ValidROI(0, 0, 128, 64)
+
+    baseline = proposals_from_anomaly_map(amap, roi, cfg)
+    profiler = StageProfiler(True)
+    profiled = proposals_from_anomaly_map(amap, roi, cfg, profiler=profiler)
+    timing = profiler.snapshot_ms()
+
+    assert profiled == baseline
+    assert timing["threshold_ms"] >= 0.0
+    assert timing["cc_ms"] >= 0.0
+    assert timing["nms_ms"] >= 0.0
 
 
 def test_proposals_filter_roi_border_band():

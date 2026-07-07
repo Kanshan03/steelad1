@@ -4,6 +4,7 @@ param(
     [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [int]$Warmup = 5,
     [int]$Repeats = 30,
+    [int]$StageProfileRepeats = 5,
     [string]$Output = ""
 )
 
@@ -32,16 +33,22 @@ if ([string]::IsNullOrWhiteSpace($Output)) {
     $Output = "runs/demo_${ImageId}_fps/benchmark_fps.json"
 }
 
-& $PythonExe scripts/benchmark_single_image_fps.py `
-    --config configs/default.yaml `
-    --profile configs/profiles/formal_5070_recall.yaml `
-    --checkpoint artifacts/checkpoints/apc_feature_adapter.pt `
-    --memory-bank $ResolvedMemoryBank `
-    --image $ResolvedImagePath `
-    --warmup $Warmup `
-    --repeats $Repeats `
-    --output $Output `
-    --quiet
+$Arguments = @(
+    "scripts/benchmark_single_image_fps.py",
+    "--config", "configs/default.yaml",
+    "--profile", "configs/profiles/formal_5070_recall.yaml",
+    "--checkpoint", "artifacts/checkpoints/apc_feature_adapter.pt",
+    "--memory-bank", $ResolvedMemoryBank,
+    "--image", $ResolvedImagePath,
+    "--warmup", "$Warmup",
+    "--repeats", "$Repeats",
+    "--profile-stages",
+    "--stage-profile-repeats", "$StageProfileRepeats",
+    "--output", $Output,
+    "--quiet"
+)
+
+& $PythonExe @Arguments
 
 if ($LASTEXITCODE -ne 0) {
     throw "benchmark failed with exit code $LASTEXITCODE"

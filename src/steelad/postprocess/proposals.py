@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
 from steelad.data.roi import ValidROI
 from steelad.postprocess.threshold import quantile_threshold
+from steelad.utils.array_stats import linear_quantile
+
+if TYPE_CHECKING:
+    from steelad.utils.profiling import StageProfiler
 
 
 @dataclass
@@ -53,8 +59,19 @@ def nms(proposals: list[Proposal], iou_thr: float) -> list[Proposal]:
     return kept
 
 
-def select_top_proposals(proposals: list[Proposal], cfg: dict) -> list[Proposal]:
-    proposals = nms(proposals, cfg["proposal"]["nms_iou"])
+def _measure(profiler: StageProfiler | None, stage: str):
+    if profiler is None:
+        return nullcontext()
+    return profiler.measure(stage)
+
+
+def select_top_proposals(
+    proposals: list[Proposal],
+    cfg: dict,
+    profiler: StageProfiler | None = None,
+) -> list[Proposal]:
+    with _measure(profiler, "nms"):
+        proposals = nms(proposals, cfg["proposal"]["nms_iou"])
     return proposals[: cfg["proposal"]["max_proposals_per_image"]]
 
 
@@ -62,9 +79,10 @@ def combine_with_supplement_proposals(
     base: list[Proposal],
     supplements: list[Proposal],
     cfg: dict,
+    profiler: StageProfiler | None = None,
 ) -> list[Proposal]:
     if not supplements:
-        return select_top_proposals(base, cfg)
+        return select_top_proposals(base, cfg, profiler=profiler)
 
     dcfg = cfg.get("dark_blob", {})
     overlap_min = float(dcfg.get("suppress_base_overlap_min", 0.75))
@@ -76,7 +94,7 @@ def combine_with_supplement_proposals(
             for supplement in supplements
         )
     ]
-    return select_top_proposals([*supplements, *filtered_base], cfg)
+    return select_top_proposals([*supplements, *filtered_base], cfg, profiler=profiler)
 
 
 def _odd_kernel_px(px: int) -> int:
@@ -86,79 +104,87 @@ def _odd_kernel_px(px: int) -> int:
     return px + 1 - px % 2
 
 
-def proposals_from_anomaly_map(amap: np.ndarray, roi: ValidROI, cfg: dict) -> list[Proposal]:
+def proposals_from_anomaly_map(
+    amap: np.ndarray,
+    roi: ValidROI,
+    cfg: dict,
+    profiler: StageProfiler | None = None,
+) -> list[Proposal]:
     ccfg = cfg["connected_components"]
     tcfg = cfg["threshold"]
+    rx1, ry1, rx2, ry2 = roi.as_xyxy()
 
-    amap2 = amap.copy().astype(np.float32)
-    mask_roi = np.zeros_like(amap2, dtype=bool)
-    mask_roi[roi.y1 : roi.y2, roi.x1 : roi.x2] = True
-    amap2[~mask_roi] = 0.0
-
-    global_thr = quantile_threshold(amap2[mask_roi], tcfg["global_quantile"], tcfg.get("min_score", 0.0))
-    binary = (amap2 >= global_thr).astype(np.uint8)
-    close_px = int(ccfg.get("morph_close_px", 0))
-    if close_px > 1:
-        close_px += 1 - close_px % 2
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-    dilate_px = int(ccfg.get("morph_dilate_px", 0))
-    if dilate_px > 1:
-        dilate_px += 1 - dilate_px % 2
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
-        binary = cv2.dilate(binary, kernel, iterations=1)
-    binary[~mask_roi] = 0
-
-    n_labels, labels, stats, _cent = cv2.connectedComponentsWithStats(binary, connectivity=8)
     out: list[Proposal] = []
-    h, w = amap2.shape
+    with _measure(profiler, "threshold"):
+        amap_roi = np.asarray(amap[ry1:ry2, rx1:rx2], dtype=np.float32)
+        global_thr = quantile_threshold(amap_roi.reshape(-1), tcfg["global_quantile"], tcfg.get("min_score", 0.0))
+        binary = (amap_roi >= global_thr).astype(np.uint8)
+        close_px = int(ccfg.get("morph_close_px", 0))
+        if close_px > 1:
+            close_px += 1 - close_px % 2
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px))
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+        dilate_px = int(ccfg.get("morph_dilate_px", 0))
+        if dilate_px > 1:
+            dilate_px += 1 - dilate_px % 2
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+            binary = cv2.dilate(binary, kernel, iterations=1)
 
-    border = int(ccfg.get("border_exclusion_px", 0))
-    for label in range(1, n_labels):
-        x, y, bw, bh, area = stats[label].tolist()
-        if area < ccfg["min_area_px"] or bw < ccfg["min_width_px"] or bh < ccfg["min_height_px"]:
-            continue
-        if area > ccfg["max_area_ratio"] * h * w:
-            continue
-        if border and (x <= border or y <= border or x + bw >= w - border or y + bh >= h - border):
-            continue
-        aspect = max(bw / max(bh, 1), bh / max(bw, 1))
-        if aspect > ccfg["max_aspect_ratio"]:
-            continue
+    with _measure(profiler, "cc"):
+        n_labels, labels, stats, _cent = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        h, w = amap.shape
+        border = int(ccfg.get("border_exclusion_px", 0))
+        for label in range(1, n_labels):
+            x, y, bw, bh, area = stats[label].tolist()
+            x_abs = int(x + rx1)
+            y_abs = int(y + ry1)
+            if area < ccfg["min_area_px"] or bw < ccfg["min_width_px"] or bh < ccfg["min_height_px"]:
+                continue
+            if area > ccfg["max_area_ratio"] * h * w:
+                continue
+            if border and (
+                x_abs <= border
+                or y_abs <= border
+                or x_abs + bw >= w - border
+                or y_abs + bh >= h - border
+            ):
+                continue
+            aspect = max(bw / max(bh, 1), bh / max(bw, 1))
+            if aspect > ccfg["max_aspect_ratio"]:
+                continue
 
-        comp_mask = labels == label
-        vals = amap2[comp_mask]
-        peak = float(vals.max())
-        mean = float(vals.mean())
-        if peak < ccfg["min_peak_score"] or mean < ccfg["min_mean_score"]:
-            continue
+            comp_mask = labels == label
+            vals = amap_roi[comp_mask]
+            peak = float(vals.max())
+            mean = float(vals.mean())
+            if peak < ccfg["min_peak_score"] or mean < ccfg["min_mean_score"]:
+                continue
 
-        bbox = [int(x), int(y), int(x + bw), int(y + bh)]
-        rx1, ry1, rx2, ry2 = roi.as_xyxy()
-        roi_border = int(ccfg.get("roi_border_exclusion_px", 0))
-        roi_border_y = int(ccfg.get("roi_border_exclusion_y_px", 0))
-        if roi_border and (
-            bbox[0] < rx1 + roi_border
-            or bbox[2] > rx2 - roi_border
-        ):
-            continue
-        if roi_border_y and (
-            bbox[1] < ry1 + roi_border_y
-            or bbox[3] > ry2 - roi_border_y
-        ):
-            continue
-        ix1, iy1 = max(bbox[0], rx1), max(bbox[1], ry1)
-        ix2, iy2 = min(bbox[2], rx2), min(bbox[3], ry2)
-        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-        box_area = max(1, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
-        invalid_overlap = 1.0 - inter / box_area
-        if invalid_overlap > ccfg["invalid_roi_overlap_max"]:
-            continue
+            bbox = [x_abs, y_abs, int(x_abs + bw), int(y_abs + bh)]
+            roi_border = int(ccfg.get("roi_border_exclusion_px", 0))
+            roi_border_y = int(ccfg.get("roi_border_exclusion_y_px", 0))
+            if roi_border and (
+                bbox[0] < rx1 + roi_border
+                or bbox[2] > rx2 - roi_border
+            ):
+                continue
+            if roi_border_y and (
+                bbox[1] < ry1 + roi_border_y
+                or bbox[3] > ry2 - roi_border_y
+            ):
+                continue
+            ix1, iy1 = max(bbox[0], rx1), max(bbox[1], ry1)
+            ix2, iy2 = min(bbox[2], rx2), min(bbox[3], ry2)
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            box_area = max(1, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+            invalid_overlap = 1.0 - inter / box_area
+            if invalid_overlap > ccfg["invalid_roi_overlap_max"]:
+                continue
 
-        score = 0.7 * peak + 0.3 * mean
-        out.append(Proposal(bbox, score, peak, mean, int(area)))
+            score = 0.7 * peak + 0.3 * mean
+            out.append(Proposal(bbox, score, peak, mean, int(area)))
 
-    return select_top_proposals(out, cfg)
+    return select_top_proposals(out, cfg, profiler=profiler)
 
 
 def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -> list[Proposal]:
@@ -187,7 +213,7 @@ def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -
 
     contrast_quantile = float(dcfg.get("contrast_quantile", 0.99))
     min_contrast = float(dcfg.get("min_contrast", 18.0))
-    threshold = max(min_contrast, float(np.quantile(dark_residual, contrast_quantile)))
+    threshold = max(min_contrast, linear_quantile(dark_residual, contrast_quantile))
     binary = (dark_residual >= threshold).astype(np.uint8)
 
     open_px = _odd_kernel_px(int(dcfg.get("morph_open_px", 0)))

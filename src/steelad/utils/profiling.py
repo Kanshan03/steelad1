@@ -1,28 +1,36 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Callable, Iterator
-
 
 STAGE_NAMES = [
     "read_gray",
     "roi",
     "tile_extract",
     "tensor_preprocess",
+    "h2d",
     "backbone",
     "embedding",
     "knn",
+    "map_interpolate",
+    "map_merge",
     "tile_to_map",
     "merge",
     "aux_photometric",
     "aux_small_contrast",
+    "threshold",
+    "cc",
+    "nms",
     "proposal_cc",
     "dark_blob",
+    "crop",
     "crop_make_or_save",
+    "classifier",
     "classifier_preprocess",
     "classifier_model",
     "classifier_post",
+    "draw",
     "draw_outputs",
 ]
 
@@ -30,7 +38,7 @@ STAGE_TIMING_KEYS = [f"{stage}_ms" for stage in STAGE_NAMES]
 
 
 def empty_stage_timing_ms() -> dict[str, float]:
-    return {key: 0.0 for key in STAGE_TIMING_KEYS}
+    return dict.fromkeys(STAGE_TIMING_KEYS, 0.0)
 
 
 def normalize_stage_timing_ms(timing: dict[str, float] | None) -> dict[str, float]:

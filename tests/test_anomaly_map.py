@@ -45,9 +45,9 @@ def test_small_contrast_anomaly_map_detects_tiny_bright_spot():
 
 def test_batch_patch_scores_to_anomaly_maps_matches_single():
     patch_scores = torch.arange(32, dtype=torch.float32).reshape(2, 16)
-    batch_maps = patch_scores_to_anomaly_maps(patch_scores, grid_hw=(4, 4), out_hw=(16, 16), gaussian_sigma=0.0)
+    batch_maps = patch_scores_to_anomaly_maps(patch_scores, grid_hw=(4, 4), out_hw=(16, 16), gaussian_sigma=1.5)
     single_maps = [
-        patch_scores_to_anomaly_map(row, grid_hw=(4, 4), out_hw=(16, 16), gaussian_sigma=0.0)
+        patch_scores_to_anomaly_map(row, grid_hw=(4, 4), out_hw=(16, 16), gaussian_sigma=1.5)
         for row in patch_scores
     ]
 

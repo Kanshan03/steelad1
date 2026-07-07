@@ -67,7 +67,9 @@ def _stage_stats(samples: list[dict[str, float]]) -> dict[str, dict[str, float]]
             "min_ms": min(values) if values else 0.0,
             "max_ms": max(values) if values else 0.0,
             "p50_ms": _percentile(values, 0.50),
+            "p90_ms": _percentile(values, 0.90),
             "p95_ms": _percentile(values, 0.95),
+            "p99_ms": _percentile(values, 0.99),
         }
     return out
 
@@ -92,12 +94,16 @@ def _time_call(fn) -> tuple[float, Any]:
 def _proposal_postprocess(cfg, gray, amap, roi_xyxy: list[int], profile_timing: bool = False) -> tuple[int, dict[str, float]]:
     roi = ValidROI(*roi_xyxy)
     profiler = StageProfiler(profile_timing)
-    with profiler.measure("proposal_cc"):
-        proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
+    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=profiler)
     with profiler.measure("dark_blob"):
         dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
     if dark_blob_proposals:
-        proposals = combine_with_supplement_proposals(proposals, dark_blob_proposals, cfg.postprocess)
+        proposals = combine_with_supplement_proposals(
+            proposals,
+            dark_blob_proposals,
+            cfg.postprocess,
+            profiler=profiler,
+        )
     return len(proposals), profiler.snapshot_ms()
 
 
@@ -110,8 +116,10 @@ def main() -> None:
     parser.add_argument("--image", default="data/raw_unlabeled/1002.jpg")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=30)
+    parser.add_argument("--profile-stages", action="store_true")
     parser.add_argument("--stage-profile-repeats", type=int, default=3)
     parser.add_argument("--output", default="runs/demo_1002_fps/benchmark_fps.json")
+    parser.add_argument("--stage-profile-output", default=None)
     parser.add_argument("--quiet", action="store_true", help="Only print the concise FPS summary.")
     args = parser.parse_args()
 
@@ -147,21 +155,31 @@ def main() -> None:
         proposal_count, _timing = result
         post_times.append(elapsed)
 
-    profile_repeats = max(1, int(args.stage_profile_repeats))
-    profile_repeats = min(profile_repeats, max(args.repeats, 1))
+    profile_repeats = 0
     map_stage_samples: list[dict[str, float]] = []
     post_stage_samples: list[dict[str, float]] = []
-    for _ in range(profile_repeats):
-        _elapsed, result = _time_call(
-            lambda: engine.infer_image_map(image_path, profile_timing=True, profile_sync=True, return_timing=True)
-        )
-        last_amap, last_roi_xyxy, map_timing = result
-        map_stage_samples.append(normalize_stage_timing_ms(map_timing))
-        _elapsed, result = _time_call(
-            lambda: _proposal_postprocess(cfg, gray, last_amap, last_roi_xyxy, profile_timing=True)
-        )
-        proposal_count, post_timing = result
-        post_stage_samples.append(normalize_stage_timing_ms(post_timing))
+    if args.profile_stages:
+        profile_repeats = max(1, int(args.stage_profile_repeats))
+        profile_repeats = min(profile_repeats, max(args.repeats, 1))
+        for _ in range(profile_repeats):
+            _elapsed, result = _time_call(
+                lambda: engine.infer_image_map(image_path, profile_timing=True, profile_sync=True, return_timing=True)
+            )
+            last_amap, last_roi_xyxy, map_timing = result
+            map_stage_samples.append(normalize_stage_timing_ms(map_timing))
+            profile_amap = last_amap
+            profile_roi_xyxy = last_roi_xyxy
+            _elapsed, result = _time_call(
+                lambda amap=profile_amap, roi=profile_roi_xyxy: _proposal_postprocess(
+                    cfg,
+                    gray,
+                    amap,
+                    roi,
+                    profile_timing=True,
+                )
+            )
+            proposal_count, post_timing = result
+            post_stage_samples.append(normalize_stage_timing_ms(post_timing))
 
     stage_samples = [
         merge_stage_timings_ms(map_timing, post_timing)
@@ -183,7 +201,7 @@ def main() -> None:
         "load_seconds": load_seconds,
         "memory_vectors": int(memory.shape[0]),
         "memory_embedding_dim": int(memory.shape[1]),
-        "memory_metadata_keys": sorted(k for k in memory_meta.keys() if k != "memory"),
+        "memory_metadata_keys": sorted(k for k in memory_meta if k != "memory"),
         "proposal_count": int(proposal_count),
         "core_anomaly_map": map_stats,
         "proposal_postprocess": post_stats,
@@ -192,6 +210,7 @@ def main() -> None:
             "fps": candidate_fps,
         },
         "stage_profile_repeats": profile_repeats,
+        "stage_profile_enabled": bool(args.profile_stages),
         "stage_timing_ms": _stage_mean(stage_samples),
         "stage_timing_stats": _stage_stats(stage_samples),
         "notes": {
@@ -204,6 +223,35 @@ def main() -> None:
     output_path = Path(args.output).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.profile_stages:
+        stage_profile_path = (
+            Path(args.stage_profile_output).resolve()
+            if args.stage_profile_output
+            else output_path.parent / "stage_profile.json"
+        )
+        stage_profile = {
+            "image": str(image_path),
+            "image_shape_hw": list(gray.shape),
+            "device": output["device"],
+            "warmup": args.warmup,
+            "benchmark_repeats": args.repeats,
+            "stage_profile_repeats": profile_repeats,
+            "stage_profile_uses_cuda_sync": torch.cuda.is_available(),
+            "proposal_count": int(proposal_count),
+            "candidate_no_save_estimate": output["candidate_no_save_estimate"],
+            "stage_timing_ms": output["stage_timing_ms"],
+            "stage_timing_stats": output["stage_timing_stats"],
+            "samples_ms": stage_samples,
+            "notes": {
+                "separate_from_fps": "Stage profiling runs after FPS timing and uses CUDA synchronization for precise stage attribution.",
+                "candidate_path": "Excludes crop saving, classifier, draw outputs, and file-writing stages.",
+            },
+        }
+        stage_profile_path.parent.mkdir(parents=True, exist_ok=True)
+        stage_profile_path.write_text(json.dumps(stage_profile, ensure_ascii=False, indent=2), encoding="utf-8")
+        output["stage_profile_path"] = str(stage_profile_path)
+        output_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if not args.quiet:
         print(json.dumps(output, ensure_ascii=False, indent=2))
@@ -218,6 +266,8 @@ def main() -> None:
     print(f"候选检测合计（不写文件/不分类/不画图）: {candidate_mean_s * 1000.0:.3f} ms/张, {candidate_fps:.3f} FPS")
     print(f"候选数量: {proposal_count}")
     print(f"结果 JSON: {output_path}")
+    if args.profile_stages:
+        print(f"Stage profile JSON: {output.get('stage_profile_path')}")
 
 
 if __name__ == "__main__":

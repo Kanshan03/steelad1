@@ -11,14 +11,14 @@ from steelad.config import Config
 from steelad.data.image_io import gray_to_rgb, load_gray, save_gray, save_rgb
 from steelad.data.roi import ValidROI, detect_valid_roi
 from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
-from steelad.data.transforms import batch_gray_to_tensor
+from steelad.data.transforms import IMAGENET_MEAN, IMAGENET_STD
 from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
 from steelad.models.feature_pool import make_patch_embeddings, patch_grid_shape
 from steelad.patchcore.anomaly_map import (
     patch_scores_to_anomaly_maps,
-    photometric_anomaly_map,
+    photometric_anomaly_crop,
     robust_normalize_map,
-    small_contrast_anomaly_map,
+    small_contrast_anomaly_crop,
 )
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
@@ -83,6 +83,102 @@ def _fuse_auxiliary_map(fused: np.ndarray, auxiliary: np.ndarray, cfg: dict, lab
     raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
 
 
+def _fuse_auxiliary_crop(
+    fused: np.ndarray,
+    auxiliary_crop: np.ndarray,
+    roi: ValidROI,
+    cfg: dict,
+    label: str,
+) -> np.ndarray:
+    if auxiliary_crop.size == 0:
+        return fused
+    auxiliary_crop = auxiliary_crop * float(cfg.get("fuse_weight", 1.0))
+    target = fused[roi.y1 : roi.y2, roi.x1 : roi.x2]
+    fuse_mode = cfg.get("fuse", "max")
+    if fuse_mode == "max":
+        np.maximum(target, auxiliary_crop, out=target)
+        return fused
+    if fuse_mode == "add":
+        target += auxiliary_crop
+        return fused
+    raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
+
+
+class _TileTensorBatchBuffers:
+    def __init__(self, device: torch.device, pin_memory: bool):
+        self.device = device
+        self.pin_memory = bool(pin_memory and device.type == "cuda")
+        self._records: dict[tuple[str, int, int], dict[str, object]] = {}
+
+    def _record(
+        self,
+        scale_name: str,
+        tile_wh: tuple[int, int],
+        max_batch: int,
+    ) -> dict[str, object]:
+        tile_w, tile_h = int(tile_wh[0]), int(tile_wh[1])
+        max_batch = max(1, int(max_batch))
+        key = (str(scale_name), tile_w, tile_h)
+        record = self._records.get(key)
+        if record is not None and int(record["max_batch"]) >= max_batch:
+            return record
+
+        shape = (max_batch, 3, tile_h, tile_w)
+        cpu = torch.empty(shape, dtype=torch.float32, pin_memory=self.pin_memory)
+        device = torch.empty(shape, dtype=torch.float32, device=self.device)
+        mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+        record = {
+            "max_batch": max_batch,
+            "tile_hw": (tile_h, tile_w),
+            "cpu": cpu,
+            "device": device,
+            "mean": mean,
+            "std": std,
+        }
+        self._records[key] = record
+        return record
+
+    def prepare_cpu(
+        self,
+        grays: list[np.ndarray],
+        scale_name: str,
+        tile_wh: tuple[int, int],
+        max_batch: int,
+    ) -> tuple[dict[str, object], torch.Tensor]:
+        if not grays:
+            raise ValueError("grays must not be empty")
+        record = self._record(scale_name, tile_wh, max(max_batch, len(grays)))
+        tile_h, tile_w = record["tile_hw"]
+        cpu = record["cpu"]
+        if not isinstance(cpu, torch.Tensor):
+            raise TypeError("Invalid CPU tile tensor buffer")
+        cpu_view = cpu[: len(grays)]
+        np_view = cpu_view.numpy()
+        for index, gray in enumerate(grays):
+            arr = np.ascontiguousarray(gray)
+            if arr.shape != (tile_h, tile_w):
+                raise ValueError(f"Unexpected tile shape: got={arr.shape}, expected={(tile_h, tile_w)}")
+            np_view[index, 0] = arr
+            np_view[index, 1] = arr
+            np_view[index, 2] = arr
+        mean = record["mean"]
+        std = record["std"]
+        if not isinstance(mean, torch.Tensor) or not isinstance(std, torch.Tensor):
+            raise TypeError("Invalid normalization tensor buffer")
+        cpu_view.div_(255.0)
+        cpu_view.sub_(mean).div_(std)
+        return record, cpu_view
+
+    def to_device(self, record: dict[str, object], cpu_view: torch.Tensor) -> torch.Tensor:
+        device = record["device"]
+        if not isinstance(device, torch.Tensor):
+            raise TypeError("Invalid device tile tensor buffer")
+        device_view = device[: cpu_view.shape[0]]
+        device_view.copy_(cpu_view, non_blocking=self.pin_memory)
+        return device_view
+
+
 class PatchCoreInferEngine:
     def __init__(self, cfg: Config, checkpoint: str | Path | None, memory: torch.Tensor):
         self.cfg = cfg
@@ -94,6 +190,10 @@ class PatchCoreInferEngine:
         self.knn_backend = str(self.knn_cfg.get("backend", "cdist")).lower()
         self.memory = self._prepare_memory(memory)
         self.memory_t = self.memory.t().contiguous() if self.knn_backend == "normalized_gemm" else None
+        self._tile_tensor_buffers = _TileTensorBatchBuffers(
+            self.device,
+            pin_memory=bool(cfg.hardware.pin_memory),
+        )
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
 
     def _prepare_memory(self, memory: torch.Tensor) -> torch.Tensor:
@@ -148,7 +248,14 @@ class PatchCoreInferEngine:
             for start in range(0, len(tiles), max_batch_tiles):
                 batch_grays = tile_grays[start : start + max_batch_tiles]
                 with profiler.measure("tensor_preprocess"):
-                    x = batch_gray_to_tensor(batch_grays).to(self.device)
+                    buffer_record, cpu_x = self._tile_tensor_buffers.prepare_cpu(
+                        batch_grays,
+                        scale_name=str(scale["name"]),
+                        tile_wh=tile_wh,
+                        max_batch=max_batch_tiles,
+                    )
+                with profiler.measure("h2d"):
+                    x = self._tile_tensor_buffers.to_device(buffer_record, cpu_x)
                 with profiler.measure("backbone"):
                     feats = self.backbone(x)
                 with profiler.measure("embedding"):
@@ -164,7 +271,7 @@ class PatchCoreInferEngine:
                         **self.knn_cfg,
                     )
                     patch_scores = dist[:, 0].reshape(batch_size, patch_count)
-                with profiler.measure("tile_to_map"):
+                with profiler.measure("map_interpolate"):
                     tile_maps.extend(
                         patch_scores_to_anomaly_maps(
                             patch_scores,
@@ -173,12 +280,12 @@ class PatchCoreInferEngine:
                             gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
                         )
                     )
-            with profiler.measure("merge"):
+            with profiler.measure("map_merge"):
                 scale_maps.append(
                     merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
                 )
 
-        with profiler.measure("merge"):
+        with profiler.measure("map_merge"):
             if not scale_maps:
                 fused = np.zeros((h, w), dtype=np.float32)
             else:
@@ -188,7 +295,7 @@ class PatchCoreInferEngine:
         photometric_cfg = amap_cfg.get("photometric", {})
         if photometric_cfg.get("enabled", False):
             with profiler.measure("aux_photometric"):
-                photo = photometric_anomaly_map(
+                photo = photometric_anomaly_crop(
                     gray,
                     roi,
                     gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
@@ -197,11 +304,11 @@ class PatchCoreInferEngine:
                     low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
                     high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
                 )
-                fused = _fuse_auxiliary_map(fused, photo, photometric_cfg, "photometric")
+                fused = _fuse_auxiliary_crop(fused, photo, roi, photometric_cfg, "photometric")
         small_cfg = amap_cfg.get("small_contrast", {})
         if small_cfg.get("enabled", False):
             with profiler.measure("aux_small_contrast"):
-                small = small_contrast_anomaly_map(
+                small = small_contrast_anomaly_crop(
                     gray,
                     roi,
                     kernel_px=int(small_cfg.get("kernel_px", 17)),
@@ -210,7 +317,7 @@ class PatchCoreInferEngine:
                     low_quantile=float(small_cfg.get("low_quantile", 0.5)),
                     high_quantile=float(small_cfg.get("high_quantile", 0.995)),
                 )
-                fused = _fuse_auxiliary_map(fused, small, small_cfg, "small_contrast")
+                fused = _fuse_auxiliary_crop(fused, small, roi, small_cfg, "small_contrast")
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
         timing = profiler.snapshot_ms()
@@ -356,12 +463,16 @@ def infer_one_image(
     timing = merge_stage_timings_ms(profiler.snapshot_ms(), map_timing)
     roi = ValidROI(*roi_xyxy)
     post_profiler = StageProfiler(profile_enabled)
-    with post_profiler.measure("proposal_cc"):
-        proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess)
+    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=post_profiler)
     with post_profiler.measure("dark_blob"):
         dark_blob_proposals = dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
     if dark_blob_proposals:
-        proposals = combine_with_supplement_proposals(proposals, dark_blob_proposals, cfg.postprocess)
+        proposals = combine_with_supplement_proposals(
+            proposals,
+            dark_blob_proposals,
+            cfg.postprocess,
+            profiler=post_profiler,
+        )
     timing = merge_stage_timings_ms(timing, post_profiler.snapshot_ms())
 
     image_id = image_path.stem
@@ -372,7 +483,7 @@ def infer_one_image(
     overlay_path = out_dir / "overlays" / f"{image_id}.png" if outputs["save_overlay"] else None
     draw_profiler = StageProfiler(profile_enabled)
     if heatmap_path is not None or overlay_path is not None:
-        with draw_profiler.measure("draw_outputs"):
+        with draw_profiler.measure("draw"):
             if heatmap_path is not None:
                 _save_heatmap(heatmap_path, amap)
             if overlay_path is not None:
@@ -393,7 +504,7 @@ def infer_one_image(
         proposal_id = f"{image_id}_p{i:02d}"
         crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg" if outputs["save_crops"] else None
         mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png" if outputs["save_masks"] else None
-        with crop_profiler.measure("crop_make_or_save"):
+        with crop_profiler.measure("crop"):
             if crop_path is not None or crop_images is not None:
                 if rgb is None:
                     rgb = gray_to_rgb(gray)

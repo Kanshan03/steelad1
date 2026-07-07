@@ -363,6 +363,7 @@ def classify_proposals_with_external_classifier(
             stage_timing_ms = normalize_stage_timing_ms(result_stage_timing)
         else:
             stage_timing_ms["classifier_model_ms"] = predict_total_ms
+        stage_timing_ms["classifier_ms"] = predict_total_ms
 
     out: list[dict] = []
     for row in rows:

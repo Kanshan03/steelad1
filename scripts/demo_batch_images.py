@@ -216,7 +216,7 @@ def main() -> None:
         )
         draw_seconds = time.perf_counter() - draw_started
         done_line("展示图", draw_seconds)
-    draw_stage_timing = normalize_stage_timing_ms({"draw_outputs_ms": draw_seconds * 1000.0})
+    draw_stage_timing = normalize_stage_timing_ms({"draw_ms": draw_seconds * 1000.0})
     stage_timing_total = merge_stage_timings_ms(
         candidate_stage_total,
         classifier_stats.get("stage_timing_ms"),
