@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 from steelad.data.roi import ValidROI
 
@@ -111,6 +112,40 @@ def merge_anomaly_tiles(
         out[tile.y1 : tile.y2, tile.x1 : tile.x2] += amap[:th, :tw]
         count[tile.y1 : tile.y2, tile.x1 : tile.x2] += 1
     return out / np.maximum(count, 1.0)
+
+
+def merge_anomaly_tile_tensors(
+    maps: list[torch.Tensor],
+    tiles: list[Tile],
+    out_hw: tuple[int, int],
+    fuse: str = "max",
+) -> torch.Tensor:
+    h, w = out_hw
+    if len(maps) != len(tiles):
+        raise ValueError("maps and tiles length mismatch")
+    if fuse not in {"max", "mean"}:
+        raise ValueError(f"Unsupported fuse={fuse}")
+    if not maps:
+        return torch.zeros((h, w), dtype=torch.float32)
+
+    first = maps[0]
+    out = torch.zeros((h, w), device=first.device, dtype=torch.float32)
+    if fuse == "max":
+        for amap, tile in zip(maps, tiles, strict=True):
+            th = tile.y2 - tile.y1
+            tw = tile.x2 - tile.x1
+            target = out[tile.y1 : tile.y2, tile.x1 : tile.x2]
+            source = amap[:th, :tw].float()
+            target.copy_(torch.maximum(target, source))
+        return out
+
+    count = torch.zeros((h, w), device=first.device, dtype=torch.float32)
+    for amap, tile in zip(maps, tiles, strict=True):
+        th = tile.y2 - tile.y1
+        tw = tile.x2 - tile.x1
+        out[tile.y1 : tile.y2, tile.x1 : tile.x2] += amap[:th, :tw].float()
+        count[tile.y1 : tile.y2, tile.x1 : tile.x2] += 1.0
+    return out / torch.clamp(count, min=1.0)
 
 
 def merge_x_intervals(

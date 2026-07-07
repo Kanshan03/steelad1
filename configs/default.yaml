@@ -124,12 +124,16 @@ patchcore:
     save_path: "artifacts/memory_bank/memory_bank.pt"
   knn:
     k: 1
-    backend: "normalized_gemm"
+    backend: "normalized_gemm"  # cdist | normalized_gemm | fp16_gemm_stream_top1
+    fallback_backend: "normalized_gemm"
+    fallback_on_error: true
     memory_dtype: "fp16"
     chunk_query: 32768
     chunk_memory: 65536
     distance: "l2"
   anomaly_map:
+    rebuild_backend: "cpu_scipy"  # cpu_scipy | gpu_fused
+    fallback_on_error: true
     upsample_mode: "bilinear"
     gaussian_sigma: 4.0
     photometric:

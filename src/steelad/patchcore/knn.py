@@ -85,6 +85,52 @@ def knn_l2_top1_normalized_mm(
 
 
 @torch.inference_mode()
+def knn_l2_top1_normalized_mm_stream(
+    query: torch.Tensor,
+    memory_t: torch.Tensor,
+    query_block: int = 8192,
+    memory_block: int = 2048,
+    distance: str = "l2",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-1 L2 KNN using blocked normalized GEMM without a full similarity matrix."""
+    if distance != "l2":
+        raise ValueError(f"Only l2 distance is supported in MVP, got {distance}")
+    if query.ndim != 2 or memory_t.ndim != 2:
+        raise ValueError("query and memory_t must be 2D tensors")
+    if query.shape[1] != memory_t.shape[0]:
+        raise ValueError("Embedding dims mismatch")
+    if memory_t.shape[1] == 0:
+        raise ValueError("memory bank is empty")
+
+    query_block = max(1, int(query_block))
+    memory_block = max(1, int(memory_block))
+    all_dist: list[torch.Tensor] = []
+    all_idx: list[torch.Tensor] = []
+    for qs in range(0, query.shape[0], query_block):
+        q = query[qs : qs + query_block].to(dtype=memory_t.dtype)
+        best_sim: torch.Tensor | None = None
+        best_idx: torch.Tensor | None = None
+        for ms in range(0, memory_t.shape[1], memory_block):
+            mt = memory_t[:, ms : ms + memory_block]
+            sim = torch.mm(q, mt)
+            local_sim, local_idx = torch.max(sim, dim=1, keepdim=True)
+            local_idx = local_idx + ms
+            if best_sim is None:
+                best_sim = local_sim
+                best_idx = local_idx
+                continue
+            update = local_sim > best_sim
+            best_sim = torch.where(update, local_sim, best_sim)
+            best_idx = torch.where(update, local_idx, best_idx)
+        if best_sim is None or best_idx is None:
+            raise ValueError("memory bank is empty")
+        dist = torch.sqrt(torch.clamp(2.0 - 2.0 * best_sim.float(), min=0.0))
+        all_dist.append(dist)
+        all_idx.append(best_idx)
+    return torch.cat(all_dist, dim=0), torch.cat(all_idx, dim=0)
+
+
+@torch.inference_mode()
 def knn_l2_scores(
     query: torch.Tensor,
     memory: torch.Tensor,
@@ -95,8 +141,13 @@ def knn_l2_scores(
     backend: str = "cdist",
     memory_t: torch.Tensor | None = None,
     memory_dtype: str | None = None,
+    query_block: int | None = None,
+    memory_block: int | None = None,
+    fallback_backend: str | None = None,
+    fallback_on_error: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute kNN distances from query patches to the PatchCore memory bank."""
+    del memory_dtype, fallback_backend, fallback_on_error
     backend = str(backend or "cdist").lower()
     if backend == "cdist":
         return knn_l2_topk_cdist(
@@ -115,7 +166,19 @@ def knn_l2_scores(
         return knn_l2_top1_normalized_mm(
             query,
             memory_t,
-            chunk_query=chunk_query,
+            chunk_query=query_block if query_block is not None else chunk_query,
+            distance=distance,
+        )
+    if backend == "fp16_gemm_stream_top1":
+        if int(k) != 1:
+            raise ValueError("fp16_gemm_stream_top1 backend supports only k=1")
+        if memory_t is None:
+            memory_t = memory.t().contiguous()
+        return knn_l2_top1_normalized_mm_stream(
+            query,
+            memory_t,
+            query_block=query_block if query_block is not None else chunk_query,
+            memory_block=memory_block if memory_block is not None else chunk_memory,
             distance=distance,
         )
     raise ValueError(f"Unsupported KNN backend: {backend}")

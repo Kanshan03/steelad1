@@ -14,6 +14,7 @@ from steelad.data.tiling import (
     extract_tile,
     filter_tiles_by_x_intervals,
     generate_horizontal_tiles,
+    merge_anomaly_tile_tensors,
     merge_anomaly_tiles,
     merge_x_intervals,
 )
@@ -26,9 +27,11 @@ from steelad.models.embedding_backend import (
 )
 from steelad.models.feature_pool import patch_grid_shape_from_image_hw
 from steelad.patchcore.anomaly_map import (
+    patch_scores_to_anomaly_map_tensors,
     patch_scores_to_anomaly_maps,
     photometric_anomaly_crop,
     robust_normalize_map,
+    robust_normalize_map_torch,
     small_contrast_anomaly_crop,
 )
 from steelad.patchcore.knn import knn_l2_scores
@@ -196,6 +199,20 @@ def _full_map_from_roi_crop(shape_hw: tuple[int, int], roi: ValidROI, crop: np.n
     return out
 
 
+def _tensor_map_to_numpy(amap: torch.Tensor) -> np.ndarray:
+    return amap.detach().cpu().numpy().astype(np.float32, copy=False)
+
+
+def _map_to_numpy(amap: np.ndarray | torch.Tensor) -> np.ndarray:
+    if isinstance(amap, torch.Tensor):
+        return _tensor_map_to_numpy(amap)
+    return amap
+
+
+def _maps_are_tensors(maps: list[np.ndarray | torch.Tensor]) -> bool:
+    return bool(maps) and all(isinstance(amap, torch.Tensor) for amap in maps)
+
+
 def _gray_risk_crop(gray: np.ndarray, roi: ValidROI, cfg: dict) -> np.ndarray:
     crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2].astype(np.float32)
     if crop.size == 0:
@@ -313,14 +330,33 @@ class PatchCoreInferEngine:
         self.feature_backend = self._build_feature_backend()
         self.knn_cfg = dict(cfg.patchcore.get("knn", {}))
         self.knn_backend = str(self.knn_cfg.get("backend", "cdist")).lower()
+        self.knn_fallback_backend = str(self.knn_cfg.get("fallback_backend", "normalized_gemm")).lower()
+        self.knn_fallback_on_error = bool(self.knn_cfg.get("fallback_on_error", True))
+        self.knn_fallback_count = 0
         self.memory = self._prepare_memory(memory)
-        self.memory_t = self.memory.t().contiguous() if self.knn_backend == "normalized_gemm" else None
+        self.memory_t = (
+            self.memory.t().contiguous()
+            if self._knn_backend_uses_memory_t(self.knn_backend)
+            or self._knn_backend_uses_memory_t(self.knn_fallback_backend)
+            else None
+        )
+        self.map_rebuild_backend = str(
+            cfg.patchcore.get("anomaly_map", {}).get("rebuild_backend", "cpu_scipy")
+        ).lower()
+        self.map_rebuild_fallback_on_error = bool(
+            cfg.patchcore.get("anomaly_map", {}).get("fallback_on_error", True)
+        )
+        self.map_rebuild_fallback_count = 0
         self._tile_tensor_buffers = _TileTensorBatchBuffers(
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
         )
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
         self.last_tile_stats: dict[str, object] = {}
+
+    @staticmethod
+    def _knn_backend_uses_memory_t(backend: str) -> bool:
+        return str(backend).lower() in {"normalized_gemm", "fp16_gemm_stream_top1"}
 
     def _build_feature_backend(self):
         pytorch_backend = PyTorchEmbeddingBackend(
@@ -355,7 +391,11 @@ class PatchCoreInferEngine:
 
     def _prepare_memory(self, memory: torch.Tensor) -> torch.Tensor:
         dtype_name = str(self.knn_cfg.get("memory_dtype", "fp32")).lower()
-        if self.knn_backend == "normalized_gemm" and dtype_name in {"fp16", "float16", "half"} and self.device.type == "cuda":
+        if (
+            self._knn_backend_uses_memory_t(self.knn_backend)
+            and dtype_name in {"fp16", "float16", "half"}
+            and self.device.type == "cuda"
+        ):
             return memory.to(self.device, dtype=torch.float16)
         return memory.to(self.device, dtype=torch.float32)
 
@@ -374,6 +414,67 @@ class PatchCoreInferEngine:
     def _scale_by_key(self) -> dict[str, dict]:
         return {_scale_key(scale): scale for scale in self.cfg.tiling["scales"]}
 
+    def _use_gpu_map_rebuild(self) -> bool:
+        return self.map_rebuild_backend in {"gpu_fused", "torch_gpu"} and self.device.type == "cuda"
+
+    def _knn_scores(self, embeddings: torch.Tensor, batch_size: int, patch_count: int, embedding_dim: int) -> torch.Tensor:
+        query = embeddings.reshape(batch_size * patch_count, embedding_dim)
+        try:
+            dist, _idx = knn_l2_scores(query, self.memory, memory_t=self.memory_t, **self.knn_cfg)
+        except Exception:
+            if (
+                not self.knn_fallback_on_error
+                or self.knn_fallback_backend == self.knn_backend
+                or not self.knn_fallback_backend
+            ):
+                raise
+            fallback_cfg = dict(self.knn_cfg)
+            fallback_cfg["backend"] = self.knn_fallback_backend
+            dist, _idx = knn_l2_scores(query, self.memory, memory_t=self.memory_t, **fallback_cfg)
+            self.knn_fallback_count += 1
+        return dist[:, 0].reshape(batch_size, patch_count)
+
+    def _patch_scores_to_tile_maps(
+        self,
+        patch_scores: torch.Tensor,
+        grid_hw: tuple[int, int],
+        out_hw: tuple[int, int],
+        gaussian_sigma: float,
+        use_gpu_rebuild: bool,
+    ) -> list[np.ndarray | torch.Tensor]:
+        if use_gpu_rebuild:
+            try:
+                maps = patch_scores_to_anomaly_map_tensors(
+                    patch_scores,
+                    grid_hw=grid_hw,
+                    out_hw=out_hw,
+                    gaussian_sigma=gaussian_sigma,
+                )
+                return [maps[index] for index in range(maps.shape[0])]
+            except Exception:
+                if not self.map_rebuild_fallback_on_error:
+                    raise
+                self.map_rebuild_fallback_count += 1
+        return patch_scores_to_anomaly_maps(
+            patch_scores,
+            grid_hw=grid_hw,
+            out_hw=out_hw,
+            gaussian_sigma=gaussian_sigma,
+        )
+
+    def _merge_tile_maps(
+        self,
+        tile_maps: list[np.ndarray | torch.Tensor],
+        tiles: list,
+        out_hw: tuple[int, int],
+        fuse: str,
+    ) -> np.ndarray | torch.Tensor:
+        if _maps_are_tensors(tile_maps):
+            tensor_maps = [amap for amap in tile_maps if isinstance(amap, torch.Tensor)]
+            return merge_anomaly_tile_tensors(tensor_maps, tiles, out_hw, fuse=fuse)
+        numpy_maps = [_map_to_numpy(amap) for amap in tile_maps]
+        return merge_anomaly_tiles(numpy_maps, tiles, out_hw, fuse=fuse)
+
     def _infer_scale_map(
         self,
         gray: np.ndarray,
@@ -383,7 +484,7 @@ class PatchCoreInferEngine:
         profiler: StageProfiler,
         intervals: list[tuple[int, int]] | None = None,
         interval_filter_cfg: dict | None = None,
-    ) -> tuple[np.ndarray | None, dict[str, object]]:
+    ) -> tuple[np.ndarray | torch.Tensor | None, dict[str, object]]:
         h, w = image_hw
         tile_wh = tuple(scale["tile_wh"])
         interval_filter_cfg = interval_filter_cfg or {}
@@ -432,9 +533,12 @@ class PatchCoreInferEngine:
         if not tiles:
             return None, scale_stats
 
-        tile_maps: list[np.ndarray] = []
+        tile_maps: list[np.ndarray | torch.Tensor] = []
+        use_gpu_rebuild = self._use_gpu_map_rebuild()
         max_batch_tiles = int(self.cfg.tiling.get("max_batch_tiles_per_scale") or len(tiles))
         max_batch_tiles = max(1, max_batch_tiles)
+        anomaly_cfg = self.cfg.patchcore["anomaly_map"]
+        gaussian_sigma = float(anomaly_cfg.get("gaussian_sigma", 4.0))
         for start in range(0, len(tiles), max_batch_tiles):
             batch_grays = tile_grays[start : start + max_batch_tiles]
             with profiler.measure("tensor_preprocess"):
@@ -459,24 +563,24 @@ class PatchCoreInferEngine:
                     f"patch_count={patch_count}, grid_hw={grid_hw}"
                 )
             with profiler.measure("knn"):
-                dist, _idx = knn_l2_scores(
-                    embeddings.reshape(batch_size * patch_count, embedding_dim),
-                    self.memory,
-                    memory_t=self.memory_t,
-                    **self.knn_cfg,
-                )
-                patch_scores = dist[:, 0].reshape(batch_size, patch_count)
+                patch_scores = self._knn_scores(embeddings, batch_size, patch_count, embedding_dim)
             with profiler.measure("map_interpolate"):
                 tile_maps.extend(
-                    patch_scores_to_anomaly_maps(
+                    self._patch_scores_to_tile_maps(
                         patch_scores,
                         grid_hw=grid_hw,
                         out_hw=(tile_wh[1], tile_wh[0]),
-                        gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
+                        gaussian_sigma=gaussian_sigma,
+                        use_gpu_rebuild=use_gpu_rebuild,
                     )
                 )
         with profiler.measure("map_merge"):
-            scale_map = merge_anomaly_tiles(tile_maps, tiles, (h, w), fuse=self.cfg.tiling.get("fuse", "max"))
+            scale_map = self._merge_tile_maps(
+                tile_maps,
+                tiles,
+                (h, w),
+                fuse=self.cfg.tiling.get("fuse", "max"),
+            )
         return scale_map, scale_stats
 
     def _auxiliary_crops(
@@ -565,7 +669,7 @@ class PatchCoreInferEngine:
 
         strategy = self._tile_strategy()
         scales_by_key = self._scale_by_key()
-        scale_maps: list[np.ndarray] = []
+        scale_maps: list[np.ndarray | torch.Tensor] = []
         scale_stats: list[dict[str, object]] = []
         aux_crops: dict[str, tuple[np.ndarray, dict]] | None = None
         risk_intervals: list[tuple[int, int]] = []
@@ -618,7 +722,7 @@ class PatchCoreInferEngine:
             refine_cfg = dict(self.cfg.tiling.get("refine", {}))
             risk_maps: list[np.ndarray] = []
             if scale_map_512 is not None:
-                risk_maps.append(robust_normalize_map(scale_map_512))
+                risk_maps.append(robust_normalize_map(_map_to_numpy(scale_map_512)))
             if bool(refine_cfg.get("use_auxiliary", True)):
                 aux_crops = self._auxiliary_crops(gray, roi, profiler)
                 if "photometric" in aux_crops:
@@ -644,14 +748,23 @@ class PatchCoreInferEngine:
         with profiler.measure("map_merge"):
             if not scale_maps:
                 fused = np.zeros((h, w), dtype=np.float32)
+            elif _maps_are_tensors(scale_maps):
+                tensor_maps = [amap.float() for amap in scale_maps if isinstance(amap, torch.Tensor)]
+                fused_tensor = torch.stack(tensor_maps, dim=0).amax(dim=0)
+                fused = _tensor_map_to_numpy(robust_normalize_map_torch(fused_tensor))
             else:
-                fused = np.maximum.reduce(scale_maps)
+                fused = np.maximum.reduce([_map_to_numpy(amap) for amap in scale_maps])
                 fused = robust_normalize_map(fused)
         if aux_crops is None:
             aux_crops = self._auxiliary_crops(gray, roi, profiler)
         fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
         self.last_tile_stats = {
             "strategy": strategy,
+            "knn_backend": self.knn_backend,
+            "knn_fallback_backend": self.knn_fallback_backend,
+            "knn_fallback_count": int(self.knn_fallback_count),
+            "map_rebuild_backend": self.map_rebuild_backend,
+            "map_rebuild_fallback_count": int(self.map_rebuild_fallback_count),
             "roi_xyxy": roi.as_xyxy(),
             "risk_intervals": [list(item) for item in risk_intervals],
             "scales": scale_stats,

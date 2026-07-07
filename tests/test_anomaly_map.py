@@ -4,6 +4,7 @@ import torch
 from steelad.data.roi import ValidROI
 from steelad.patchcore.anomaly_map import (
     patch_scores_to_anomaly_map,
+    patch_scores_to_anomaly_map_tensors,
     patch_scores_to_anomaly_maps,
     photometric_anomaly_map,
     small_contrast_anomaly_map,
@@ -54,3 +55,42 @@ def test_batch_patch_scores_to_anomaly_maps_matches_single():
     assert len(batch_maps) == 2
     for batch_map, single_map in zip(batch_maps, single_maps, strict=True):
         assert np.allclose(batch_map, single_map)
+
+
+def test_torch_patch_scores_to_anomaly_maps_matches_cpu_without_blur():
+    patch_scores = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+    tensor_maps = patch_scores_to_anomaly_map_tensors(
+        patch_scores,
+        grid_hw=(4, 4),
+        out_hw=(16, 16),
+        gaussian_sigma=0.0,
+    )
+    cpu_maps = patch_scores_to_anomaly_maps(
+        patch_scores,
+        grid_hw=(4, 4),
+        out_hw=(16, 16),
+        gaussian_sigma=0.0,
+    )
+
+    assert tuple(tensor_maps.shape) == (2, 16, 16)
+    for tensor_map, cpu_map in zip(tensor_maps, cpu_maps, strict=True):
+        assert np.allclose(tensor_map.numpy(), cpu_map)
+
+
+def test_torch_patch_scores_to_anomaly_maps_matches_cpu_with_blur():
+    patch_scores = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+    tensor_maps = patch_scores_to_anomaly_map_tensors(
+        patch_scores,
+        grid_hw=(4, 4),
+        out_hw=(16, 16),
+        gaussian_sigma=1.5,
+    )
+    cpu_maps = patch_scores_to_anomaly_maps(
+        patch_scores,
+        grid_hw=(4, 4),
+        out_hw=(16, 16),
+        gaussian_sigma=1.5,
+    )
+
+    for tensor_map, cpu_map in zip(tensor_maps, cpu_maps, strict=True):
+        assert np.allclose(tensor_map.numpy(), cpu_map, atol=1e-5)

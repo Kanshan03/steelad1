@@ -16,6 +16,12 @@ param(
     [string]$TileStrategy = "",
     [int]$Tile512Stride = 0,
     [int]$Tile768Stride = 0,
+    [ValidateSet("", "cdist", "normalized_gemm", "fp16_gemm_stream_top1")]
+    [string]$KnnBackend = "",
+    [int]$KnnQueryBlock = 0,
+    [int]$KnnMemoryBlock = 0,
+    [ValidateSet("", "cpu_scipy", "gpu_fused")]
+    [string]$MapRebuildBackend = "",
     [switch]$NoTrtFallback,
     [switch]$OpenResult,
     [switch]$KeepExtraOutputs
@@ -108,6 +114,18 @@ if ($Tile512Stride -gt 0) {
 }
 if ($Tile768Stride -gt 0) {
     $Arguments += @("--tile-768-stride", "$Tile768Stride")
+}
+if (-not [string]::IsNullOrWhiteSpace($KnnBackend)) {
+    $Arguments += @("--knn-backend", $KnnBackend)
+}
+if ($KnnQueryBlock -gt 0) {
+    $Arguments += @("--knn-query-block", "$KnnQueryBlock")
+}
+if ($KnnMemoryBlock -gt 0) {
+    $Arguments += @("--knn-memory-block", "$KnnMemoryBlock")
+}
+if (-not [string]::IsNullOrWhiteSpace($MapRebuildBackend)) {
+    $Arguments += @("--map-rebuild-backend", $MapRebuildBackend)
 }
 if ($NoTrtFallback) {
     $Arguments += "--no-trt-fallback"

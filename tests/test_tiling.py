@@ -1,10 +1,12 @@
 import numpy as np
+import torch
 
 from steelad.data.roi import ValidROI
 from steelad.data.tiling import (
     extract_tile,
     filter_tiles_by_x_intervals,
     generate_horizontal_tiles,
+    merge_anomaly_tile_tensors,
     merge_anomaly_tiles,
     merge_x_intervals,
 )
@@ -32,6 +34,17 @@ def test_merge_anomaly_tiles_max():
     out = merge_anomaly_tiles(maps, tiles, (512, 1024), fuse="max")
     assert out[:, :512].max() == 1
     assert out[:, 512:].max() == 2
+
+
+def test_merge_anomaly_tile_tensors_matches_numpy_max():
+    tiles = generate_horizontal_tiles((1024, 512), ValidROI(0, 0, 1024, 512), (512, 512), (512, 512), "s")
+    maps = [np.ones((512, 512), dtype=np.float32), np.full((512, 512), 2, dtype=np.float32)]
+    tensor_maps = [torch.from_numpy(amap) for amap in maps]
+
+    expected = merge_anomaly_tiles(maps, tiles, (512, 1024), fuse="max")
+    actual = merge_anomaly_tile_tensors(tensor_maps, tiles, (512, 1024), fuse="max")
+
+    assert np.allclose(actual.numpy(), expected)
 
 
 def test_merge_x_intervals_clips_and_merges():

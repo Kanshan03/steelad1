@@ -67,6 +67,19 @@ def _apply_tiling_cli_overrides(cfg, args: argparse.Namespace) -> None:
             scale["stride_xy"] = [int(stride_overrides[key]), int(scale["stride_xy"][1])]
 
 
+def _apply_patchcore_cli_overrides(cfg, args: argparse.Namespace) -> None:
+    knn_cfg = cfg.patchcore.setdefault("knn", {})
+    if args.knn_backend is not None:
+        knn_cfg["backend"] = args.knn_backend
+    if args.knn_query_block is not None:
+        knn_cfg["query_block"] = int(args.knn_query_block)
+    if args.knn_memory_block is not None:
+        knn_cfg["memory_block"] = int(args.knn_memory_block)
+    anomaly_cfg = cfg.patchcore.setdefault("anomaly_map", {})
+    if args.map_rebuild_backend is not None:
+        anomaly_cfg["rebuild_backend"] = args.map_rebuild_backend
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Quiet batch SteelAD demo runner.")
     parser.add_argument("--config", default="configs/default.yaml")
@@ -94,6 +107,14 @@ def main() -> None:
     )
     parser.add_argument("--tile-512-stride", type=int, default=None)
     parser.add_argument("--tile-768-stride", type=int, default=None)
+    parser.add_argument(
+        "--knn-backend",
+        choices=["cdist", "normalized_gemm", "fp16_gemm_stream_top1"],
+        default=None,
+    )
+    parser.add_argument("--knn-query-block", type=int, default=None)
+    parser.add_argument("--knn-memory-block", type=int, default=None)
+    parser.add_argument("--map-rebuild-backend", choices=["cpu_scipy", "gpu_fused"], default=None)
     args = parser.parse_args()
 
     script_started = time.perf_counter()
@@ -136,6 +157,7 @@ def main() -> None:
     if args.no_trt_fallback:
         cfg.runtime["trt_fallback_on_error"] = False
     _apply_tiling_cli_overrides(cfg, args)
+    _apply_patchcore_cli_overrides(cfg, args)
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     if torch.cuda.is_available():
@@ -290,6 +312,10 @@ def main() -> None:
         "feature_backend": cfg.runtime.get("feature_backend", "pytorch"),
         "tile_strategy": cfg.tiling.get("strategy", "full_dual_scale"),
         "tile_scales": cfg.tiling.get("scales", []),
+        "knn_backend": cfg.patchcore.get("knn", {}).get("backend", "cdist"),
+        "knn_query_block": cfg.patchcore.get("knn", {}).get("query_block"),
+        "knn_memory_block": cfg.patchcore.get("knn", {}).get("memory_block"),
+        "map_rebuild_backend": cfg.patchcore.get("anomaly_map", {}).get("rebuild_backend", "cpu_scipy"),
         "model_load_seconds": round(load_seconds, 3),
         "warmup_seconds": round(warmup_seconds, 3),
         "infer_images_seconds": round(infer_seconds, 3),
