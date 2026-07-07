@@ -16,6 +16,7 @@ from steelad.config import load_config
 from steelad.utils.jsonl import read_jsonl
 
 BACKGROUND_KEYWORDS = ("背景",)
+DEFAULT_KEY_IDS = "1016,1040,1042,1090,1139,1188,1209"
 
 
 def _parse_key_ids(text: str) -> list[str]:
@@ -349,9 +350,39 @@ def _summary_counts(features: list[dict[str, Any]]) -> dict[str, dict[str, int]]
     return summary
 
 
+def _wide_large_records(
+    records: list[dict[str, Any]],
+    *,
+    min_width: int,
+    max_count: int,
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for record in records:
+        try:
+            width = int(record.get("width") or 0)
+        except (TypeError, ValueError):
+            width = 0
+        if width >= min_width:
+            candidates.append(record)
+            continue
+        roi_width = _roi_width(record)
+        if roi_width >= min_width:
+            candidates.append(record)
+
+    return sorted(
+        candidates,
+        key=lambda item: (
+            int(item.get("width") or 0),
+            int(item.get("height") or 0),
+            _image_id_from_record(item),
+        ),
+        reverse=True,
+    )[:max_count]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build P4 validation image lists.")
-    parser.add_argument("--key-ids", required=True)
+    parser.add_argument("--key-ids", default=DEFAULT_KEY_IDS)
     parser.add_argument("--out-dir", default="runs/validation_sets")
     parser.add_argument("--raw-dir", default="data/raw_unlabeled")
     parser.add_argument("--raw-index", default="runs/formal_data_index/raw_unlabeled.jsonl")
@@ -365,6 +396,8 @@ def main() -> None:
     parser.add_argument("--trigger-profile", default="configs/profiles/fast_5070_candidate.yaml")
     parser.add_argument("--raw-300-size", type=int, default=300)
     parser.add_argument("--raw-500-size", type=int, default=500)
+    parser.add_argument("--wide-large-size", type=int, default=50)
+    parser.add_argument("--wide-min-width", type=int, default=2048)
     parser.add_argument("--edge-px", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -390,21 +423,30 @@ def main() -> None:
 
     raw500 = _stratified_sample(raw_features, min(int(args.raw_500_size), len(raw_features)), int(args.seed))
     raw300 = raw500[: min(int(args.raw_300_size), len(raw500))]
+    wide_large = _wide_large_records(
+        [*raw_records, *normal_records, *synthetic_records],
+        min_width=int(args.wide_min_width),
+        max_count=int(args.wide_large_size),
+    )
 
     _write_list(out_dir / "key_set.txt", key_paths)
     _write_list(out_dir / "raw_stratified_300.txt", raw300)
     _write_list(out_dir / "raw_stratified_500.txt", raw500)
     _write_list(out_dir / "normal_val.txt", normal_records)
     _write_list(out_dir / "synthetic_val.txt", synthetic_records)
+    _write_list(out_dir / "wide_large.txt", wide_large)
 
     summary = {
         "out_dir": str(out_dir),
+        "key_ids": _parse_key_ids(args.key_ids),
         "key_set": len(key_paths),
         "raw_records": len(raw_records),
         "raw_stratified_300": len(raw300),
         "raw_stratified_500": len(raw500),
         "normal_val": len(normal_records),
         "synthetic_val": len(synthetic_records),
+        "wide_large": len(wide_large),
+        "wide_large_min_width": int(args.wide_min_width),
         "seed": int(args.seed),
         "stratification": {
             "considered_features": [
@@ -425,6 +467,7 @@ def main() -> None:
             "raw_stratified_500": str(out_dir / "raw_stratified_500.txt"),
             "normal_val": str(out_dir / "normal_val.txt"),
             "synthetic_val": str(out_dir / "synthetic_val.txt"),
+            "wide_large": str(out_dir / "wide_large.txt"),
         },
     }
     (out_dir / "selection_summary.json").write_text(
