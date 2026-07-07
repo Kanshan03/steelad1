@@ -118,6 +118,10 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--profile-stages", action="store_true")
     parser.add_argument("--stage-profile-repeats", type=int, default=3)
+    parser.add_argument("--feature-backend", choices=["pytorch", "tensorrt", "compare"], default=None)
+    parser.add_argument("--trt-512-engine", default=None)
+    parser.add_argument("--trt-768-engine", default=None)
+    parser.add_argument("--no-trt-fallback", action="store_true")
     parser.add_argument("--output", default="runs/demo_1002_fps/benchmark_fps.json")
     parser.add_argument("--stage-profile-output", default=None)
     parser.add_argument("--quiet", action="store_true", help="Only print the concise FPS summary.")
@@ -125,6 +129,14 @@ def main() -> None:
 
     load_started = time.perf_counter()
     cfg = load_config(Path(args.config), Path(args.profile))
+    if args.feature_backend is not None:
+        cfg.runtime["feature_backend"] = args.feature_backend
+    if args.trt_512_engine:
+        cfg.runtime["trt_512_engine"] = args.trt_512_engine
+    if args.trt_768_engine:
+        cfg.runtime["trt_768_engine"] = args.trt_768_engine
+    if args.no_trt_fallback:
+        cfg.runtime["trt_fallback_on_error"] = False
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     _sync()
@@ -202,6 +214,8 @@ def main() -> None:
         "memory_vectors": int(memory.shape[0]),
         "memory_embedding_dim": int(memory.shape[1]),
         "memory_metadata_keys": sorted(k for k in memory_meta if k != "memory"),
+        "feature_backend": cfg.runtime.get("feature_backend", "pytorch"),
+        "trt_fallback_on_error": bool(cfg.runtime.get("trt_fallback_on_error", True)),
         "proposal_count": int(proposal_count),
         "core_anomaly_map": map_stats,
         "proposal_postprocess": post_stats,

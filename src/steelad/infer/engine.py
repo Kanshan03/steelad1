@@ -13,7 +13,12 @@ from steelad.data.roi import ValidROI, detect_valid_roi
 from steelad.data.tiling import extract_tile, generate_horizontal_tiles, merge_anomaly_tiles
 from steelad.data.transforms import IMAGENET_MEAN, IMAGENET_STD
 from steelad.models.backbone import build_backbone_from_config, load_backbone_checkpoint
-from steelad.models.feature_pool import make_patch_embeddings, patch_grid_shape
+from steelad.models.embedding_backend import (
+    CompareEmbeddingBackend,
+    PyTorchEmbeddingBackend,
+    TensorRTEmbeddingBackend,
+)
+from steelad.models.feature_pool import patch_grid_shape_from_image_hw
 from steelad.patchcore.anomaly_map import (
     patch_scores_to_anomaly_maps,
     photometric_anomaly_crop,
@@ -186,6 +191,7 @@ class PatchCoreInferEngine:
         self.backbone = build_backbone_from_config(cfg)
         load_backbone_checkpoint(self.backbone, checkpoint, device="cpu")
         self.backbone.to(self.device).eval()
+        self.feature_backend = self._build_feature_backend()
         self.knn_cfg = dict(cfg.patchcore.get("knn", {}))
         self.knn_backend = str(self.knn_cfg.get("backend", "cdist")).lower()
         self.memory = self._prepare_memory(memory)
@@ -195,6 +201,37 @@ class PatchCoreInferEngine:
             pin_memory=bool(cfg.hardware.pin_memory),
         )
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
+
+    def _build_feature_backend(self):
+        pytorch_backend = PyTorchEmbeddingBackend(
+            self.backbone,
+            normalize=self.cfg.model.get("normalize_embedding", True),
+        )
+        runtime_cfg = dict(self.cfg.runtime)
+        backend_name = str(runtime_cfg.get("feature_backend", "pytorch")).lower()
+        if bool(runtime_cfg.get("compare_trt_pytorch", False)):
+            backend_name = "compare"
+        if backend_name == "pytorch":
+            return pytorch_backend
+        engine_paths = {
+            "512x512": runtime_cfg.get("trt_512_engine", "artifacts/trt/steelad_embed_512_fp16.engine"),
+            "768x512": runtime_cfg.get("trt_768_engine", "artifacts/trt/steelad_embed_768_fp16.engine"),
+        }
+        trt_backend = TensorRTEmbeddingBackend(
+            engine_paths=engine_paths,
+            device=self.device,
+            fallback_backend=pytorch_backend,
+            fallback_on_error=bool(runtime_cfg.get("trt_fallback_on_error", True)),
+        )
+        if backend_name == "tensorrt":
+            return trt_backend
+        if backend_name == "compare":
+            return CompareEmbeddingBackend(
+                reference_backend=pytorch_backend,
+                candidate_backend=trt_backend,
+                return_candidate=True,
+            )
+        raise ValueError(f"Unsupported runtime.feature_backend: {backend_name}")
 
     def _prepare_memory(self, memory: torch.Tensor) -> torch.Tensor:
         dtype_name = str(self.knn_cfg.get("memory_dtype", "fp32")).lower()
@@ -256,13 +293,18 @@ class PatchCoreInferEngine:
                     )
                 with profiler.measure("h2d"):
                     x = self._tile_tensor_buffers.to_device(buffer_record, cpu_x)
-                with profiler.measure("backbone"):
-                    feats = self.backbone(x)
-                with profiler.measure("embedding"):
-                    embeddings = make_patch_embeddings(
-                        feats, normalize=self.cfg.model.get("normalize_embedding", True)
+                embeddings = self.feature_backend.infer_embeddings(
+                    x,
+                    scale_name=str(scale["name"]),
+                    profiler=profiler,
+                )
+                batch_size, patch_count, embedding_dim = embeddings.shape
+                grid_hw = patch_grid_shape_from_image_hw((tile_wh[1], tile_wh[0]))
+                if grid_hw[0] * grid_hw[1] != patch_count:
+                    raise ValueError(
+                        f"Embedding patch count mismatch for scale={scale['name']}: "
+                        f"patch_count={patch_count}, grid_hw={grid_hw}"
                     )
-                    batch_size, patch_count, embedding_dim = embeddings.shape
                 with profiler.measure("knn"):
                     dist, _idx = knn_l2_scores(
                         embeddings.reshape(batch_size * patch_count, embedding_dim),
@@ -275,7 +317,7 @@ class PatchCoreInferEngine:
                     tile_maps.extend(
                         patch_scores_to_anomaly_maps(
                             patch_scores,
-                            grid_hw=patch_grid_shape(feats),
+                            grid_hw=grid_hw,
                             out_hw=(tile_wh[1], tile_wh[0]),
                             gaussian_sigma=self.cfg.patchcore["anomaly_map"].get("gaussian_sigma", 4.0),
                         )

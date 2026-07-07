@@ -15,6 +15,11 @@ hardware:
 runtime:
   mode: "review"
   profile_timing: false
+  feature_backend: "pytorch"  # pytorch | tensorrt | compare
+  trt_512_engine: "artifacts/trt/steelad_embed_512_fp16.engine"
+  trt_768_engine: "artifacts/trt/steelad_embed_768_fp16.engine"
+  trt_fallback_on_error: true
+  compare_trt_pytorch: false
 
 data:
   normal_clean_dir: "D:/desktop/steelad/data/normal_clean"

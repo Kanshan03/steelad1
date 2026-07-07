@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+import torch
+import torch.nn.functional as F
+
+from steelad.models.feature_pool import make_patch_embeddings
+
+
+class FeatureExtractorBackend(Protocol):
+    def infer_embeddings(
+        self,
+        x: torch.Tensor,
+        scale_name: str,
+        profiler: object | None = None,
+    ) -> torch.Tensor:
+        ...
+
+
+class PyTorchEmbeddingBackend:
+    def __init__(self, backbone: torch.nn.Module, normalize: bool = True):
+        self.backbone = backbone
+        self.normalize = bool(normalize)
+
+    def infer_embeddings(
+        self,
+        x: torch.Tensor,
+        scale_name: str,
+        profiler: object | None = None,
+    ) -> torch.Tensor:
+        del scale_name
+        if profiler is None:
+            features = self.backbone(x)
+            return make_patch_embeddings(features, normalize=self.normalize)
+
+        with profiler.measure("backbone"):
+            features = self.backbone(x)
+        with profiler.measure("embedding"):
+            return make_patch_embeddings(features, normalize=self.normalize)
+
+
+@dataclass
+class _TensorRTSession:
+    engine_path: Path
+    engine: object
+    context: object
+    input_name: str
+    output_name: str
+    input_dtype: torch.dtype
+    output_dtype: torch.dtype
+
+
+class TensorRTEmbeddingBackend:
+    def __init__(
+        self,
+        engine_paths: dict[str, str | Path | None],
+        device: torch.device,
+        fallback_backend: FeatureExtractorBackend | None = None,
+        fallback_on_error: bool = True,
+    ):
+        self.engine_paths = {
+            self._normalize_scale_key(key): Path(value)
+            for key, value in engine_paths.items()
+            if value is not None and str(value).strip()
+        }
+        self.device = device
+        self.fallback_backend = fallback_backend
+        self.fallback_on_error = bool(fallback_on_error)
+        self._sessions: dict[str, _TensorRTSession] = {}
+        self._keepalive: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.last_error: str | None = None
+
+    @staticmethod
+    def _normalize_scale_key(scale_name: str) -> str:
+        text = str(scale_name).strip().lower().replace("_", "x")
+        if text in {"512", "512x512"}:
+            return "512x512"
+        if text in {"768", "768x512", "512x768"}:
+            return "768x512"
+        return text
+
+    def _fallback(
+        self,
+        x: torch.Tensor,
+        scale_name: str,
+        profiler: object | None,
+        exc: Exception,
+    ) -> torch.Tensor:
+        self.last_error = f"{type(exc).__name__}: {exc}"
+        if self.fallback_on_error and self.fallback_backend is not None:
+            return self.fallback_backend.infer_embeddings(x, scale_name, profiler=profiler)
+        raise exc
+
+    def _load_session(self, scale_name: str) -> _TensorRTSession:
+        key = self._normalize_scale_key(scale_name)
+        session = self._sessions.get(key)
+        if session is not None:
+            return session
+        engine_path = self.engine_paths.get(key)
+        if engine_path is None:
+            raise FileNotFoundError(f"No TensorRT engine configured for scale={scale_name}")
+        if not engine_path.exists():
+            raise FileNotFoundError(engine_path)
+        if self.device.type != "cuda":
+            raise RuntimeError("TensorRTEmbeddingBackend requires a CUDA device")
+
+        import tensorrt as trt
+
+        logger = trt.Logger(trt.Logger.ERROR)
+        runtime = trt.Runtime(logger)
+        engine_bytes = engine_path.read_bytes()
+        engine = runtime.deserialize_cuda_engine(engine_bytes)
+        if engine is None:
+            raise RuntimeError(f"Failed to deserialize TensorRT engine: {engine_path}")
+        context = engine.create_execution_context()
+
+        input_name: str | None = None
+        output_name: str | None = None
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            mode = engine.get_tensor_mode(name)
+            if mode == trt.TensorIOMode.INPUT:
+                input_name = name
+            elif mode == trt.TensorIOMode.OUTPUT:
+                output_name = name
+        if input_name is None or output_name is None:
+            raise RuntimeError(f"Expected one TensorRT input and output in {engine_path}")
+
+        session = _TensorRTSession(
+            engine_path=engine_path,
+            engine=engine,
+            context=context,
+            input_name=input_name,
+            output_name=output_name,
+            input_dtype=self._trt_dtype_to_torch(engine.get_tensor_dtype(input_name), trt),
+            output_dtype=self._trt_dtype_to_torch(engine.get_tensor_dtype(output_name), trt),
+        )
+        self._sessions[key] = session
+        return session
+
+    @staticmethod
+    def _trt_dtype_to_torch(dtype: object, trt: object) -> torch.dtype:
+        if dtype == trt.DataType.HALF:
+            return torch.float16
+        if dtype == trt.DataType.FLOAT:
+            return torch.float32
+        if dtype == trt.DataType.BF16:
+            return torch.bfloat16
+        if dtype == trt.DataType.INT32:
+            return torch.int32
+        if dtype == trt.DataType.INT64:
+            return torch.int64
+        if dtype == trt.DataType.BOOL:
+            return torch.bool
+        raise TypeError(f"Unsupported TensorRT dtype: {dtype}")
+
+    def _infer_trt(self, x: torch.Tensor, scale_name: str) -> torch.Tensor:
+        session = self._load_session(scale_name)
+        x_trt = x.to(device=self.device, dtype=session.input_dtype).contiguous()
+        shape = tuple(int(v) for v in x_trt.shape)
+        if not session.context.set_input_shape(session.input_name, shape):
+            raise RuntimeError(f"TensorRT rejected input shape for {scale_name}: {shape}")
+        output_shape = tuple(int(v) for v in session.context.get_tensor_shape(session.output_name))
+        if not output_shape or any(dim < 0 for dim in output_shape):
+            raise RuntimeError(f"TensorRT unresolved output shape for {scale_name}: {output_shape}")
+        output = torch.empty(output_shape, device=self.device, dtype=session.output_dtype)
+        session.context.set_tensor_address(session.input_name, int(x_trt.data_ptr()))
+        session.context.set_tensor_address(session.output_name, int(output.data_ptr()))
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        ok = session.context.execute_async_v3(stream_handle=stream)
+        if not ok:
+            raise RuntimeError(f"TensorRT execute_async_v3 failed for {scale_name}")
+        self._keepalive = (x_trt, output)
+        return output
+
+    def infer_embeddings(
+        self,
+        x: torch.Tensor,
+        scale_name: str,
+        profiler: object | None = None,
+    ) -> torch.Tensor:
+        try:
+            if profiler is None:
+                return self._infer_trt(x, scale_name)
+            with profiler.measure("backbone"):
+                return self._infer_trt(x, scale_name)
+        except Exception as exc:
+            return self._fallback(x, scale_name, profiler, exc)
+
+
+class CompareEmbeddingBackend:
+    def __init__(
+        self,
+        reference_backend: FeatureExtractorBackend,
+        candidate_backend: FeatureExtractorBackend,
+        return_candidate: bool = True,
+    ):
+        self.reference_backend = reference_backend
+        self.candidate_backend = candidate_backend
+        self.return_candidate = bool(return_candidate)
+        self.records: list[dict[str, object]] = []
+
+    @staticmethod
+    def _quantile_1d(values: torch.Tensor, q: float) -> float:
+        if values.numel() == 0:
+            return 0.0
+        k = max(1, min(values.numel(), int(values.numel() * float(q) + 0.5)))
+        return float(values.reshape(-1).kthvalue(k).values.item())
+
+    @staticmethod
+    def _compare_tensors(reference: torch.Tensor, candidate: torch.Tensor) -> dict[str, object]:
+        if reference.shape != candidate.shape:
+            return {
+                "shape_match": False,
+                "reference_shape": list(reference.shape),
+                "candidate_shape": list(candidate.shape),
+            }
+        ref = reference.detach().float()
+        cand = candidate.detach().float()
+        diff = (ref - cand).abs()
+        flat_diff = diff.reshape(-1)
+        ref_flat = ref.reshape(-1, ref.shape[-1])
+        cand_flat = cand.reshape(-1, cand.shape[-1])
+        cosine = F.cosine_similarity(ref_flat, cand_flat, dim=1)
+        return {
+            "shape_match": True,
+            "shape": list(reference.shape),
+            "mean_abs_error": float(flat_diff.mean().item()) if flat_diff.numel() else 0.0,
+            "p99_abs_error": CompareEmbeddingBackend._quantile_1d(flat_diff, 0.99),
+            "max_abs_error": float(flat_diff.max().item()) if flat_diff.numel() else 0.0,
+            "mean_cosine_similarity": float(cosine.mean().item()) if cosine.numel() else 1.0,
+            "p1_cosine_similarity": CompareEmbeddingBackend._quantile_1d(cosine, 0.01) if cosine.numel() else 1.0,
+        }
+
+    def infer_embeddings(
+        self,
+        x: torch.Tensor,
+        scale_name: str,
+        profiler: object | None = None,
+    ) -> torch.Tensor:
+        reference = self.reference_backend.infer_embeddings(x, scale_name, profiler=None)
+        try:
+            candidate = self.candidate_backend.infer_embeddings(x, scale_name, profiler=profiler)
+            record = {
+                "scale": scale_name,
+                "ok": True,
+                **self._compare_tensors(reference, candidate),
+            }
+            self.records.append(record)
+            return candidate if self.return_candidate else reference
+        except Exception as exc:
+            record = {
+                "scale": scale_name,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            self.records.append(record)
+            return reference

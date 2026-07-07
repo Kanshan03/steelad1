@@ -8,6 +8,11 @@ param(
     [int]$Warmup = 1,
     [ValidateSet("", "review", "online")]
     [string]$RuntimeMode = "",
+    [ValidateSet("", "pytorch", "tensorrt", "compare")]
+    [string]$FeatureBackend = "",
+    [string]$Trt512Engine = "artifacts/trt/steelad_embed_512_fp16.engine",
+    [string]$Trt768Engine = "artifacts/trt/steelad_embed_768_fp16.engine",
+    [switch]$NoTrtFallback,
     [switch]$OpenResult,
     [switch]$KeepExtraOutputs
 )
@@ -81,6 +86,18 @@ if ($KeepExtraOutputs) {
 }
 if (-not [string]::IsNullOrWhiteSpace($RuntimeMode)) {
     $Arguments += @("--runtime-mode", $RuntimeMode)
+}
+if (-not [string]::IsNullOrWhiteSpace($FeatureBackend)) {
+    $Arguments += @("--feature-backend", $FeatureBackend)
+}
+if ($FeatureBackend -in @("tensorrt", "compare")) {
+    $Arguments += @(
+        "--trt-512-engine", $Trt512Engine,
+        "--trt-768-engine", $Trt768Engine
+    )
+}
+if ($NoTrtFallback) {
+    $Arguments += "--no-trt-fallback"
 }
 
 & $PythonExe @Arguments

@@ -5,6 +5,11 @@ param(
     [int]$Warmup = 5,
     [int]$Repeats = 30,
     [int]$StageProfileRepeats = 5,
+    [ValidateSet("", "pytorch", "tensorrt", "compare")]
+    [string]$FeatureBackend = "",
+    [string]$Trt512Engine = "artifacts/trt/steelad_embed_512_fp16.engine",
+    [string]$Trt768Engine = "artifacts/trt/steelad_embed_768_fp16.engine",
+    [switch]$NoTrtFallback,
     [string]$Output = ""
 )
 
@@ -47,6 +52,19 @@ $Arguments = @(
     "--output", $Output,
     "--quiet"
 )
+
+if (-not [string]::IsNullOrWhiteSpace($FeatureBackend)) {
+    $Arguments += @("--feature-backend", $FeatureBackend)
+}
+if ($FeatureBackend -in @("tensorrt", "compare")) {
+    $Arguments += @(
+        "--trt-512-engine", $Trt512Engine,
+        "--trt-768-engine", $Trt768Engine
+    )
+}
+if ($NoTrtFallback) {
+    $Arguments += "--no-trt-fallback"
+}
 
 & $PythonExe @Arguments
 

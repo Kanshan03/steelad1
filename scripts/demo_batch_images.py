@@ -66,6 +66,10 @@ def main() -> None:
     parser.add_argument("--hide-timing", action="store_true")
     parser.add_argument("--show-key-timing", action="store_true")
     parser.add_argument("--runtime-mode", choices=["review", "online"], default=None)
+    parser.add_argument("--feature-backend", choices=["pytorch", "tensorrt", "compare"], default=None)
+    parser.add_argument("--trt-512-engine", default=None)
+    parser.add_argument("--trt-768-engine", default=None)
+    parser.add_argument("--no-trt-fallback", action="store_true")
     args = parser.parse_args()
 
     script_started = time.perf_counter()
@@ -99,6 +103,14 @@ def main() -> None:
     cfg = load_config(Path(args.config), Path(args.profile))
     if args.runtime_mode is not None:
         cfg.runtime["mode"] = args.runtime_mode
+    if args.feature_backend is not None:
+        cfg.runtime["feature_backend"] = args.feature_backend
+    if args.trt_512_engine:
+        cfg.runtime["trt_512_engine"] = args.trt_512_engine
+    if args.trt_768_engine:
+        cfg.runtime["trt_768_engine"] = args.trt_768_engine
+    if args.no_trt_fallback:
+        cfg.runtime["trt_fallback_on_error"] = False
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     if torch.cuda.is_available():

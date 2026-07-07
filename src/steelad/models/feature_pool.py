@@ -21,3 +21,11 @@ def make_patch_embeddings(features: dict[str, torch.Tensor], normalize: bool = T
 def patch_grid_shape(features: dict[str, torch.Tensor]) -> tuple[int, int]:
     f2 = features["layer2"]
     return int(f2.shape[-2]), int(f2.shape[-1])
+
+
+def patch_grid_shape_from_image_hw(image_hw: tuple[int, int], output_stride: int = 8) -> tuple[int, int]:
+    image_h, image_w = int(image_hw[0]), int(image_hw[1])
+    stride = int(output_stride)
+    if stride <= 0:
+        raise ValueError("output_stride must be positive")
+    return image_h // stride, image_w // stride
