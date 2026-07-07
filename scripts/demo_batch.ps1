@@ -22,6 +22,14 @@ param(
     [int]$KnnMemoryBlock = 0,
     [ValidateSet("", "cpu_scipy", "gpu_fused")]
     [string]$MapRebuildBackend = "",
+    [ValidateSet("", "cv2", "torch")]
+    [string]$AuxMapBackend = "",
+    [switch]$NoAuxMapFallback,
+    [ValidateSet("", "cv2", "torch")]
+    [string]$DarkBlobBackend = "",
+    [switch]$NoDarkBlobBackendFallback,
+    [switch]$EnableDarkBlobTrigger,
+    [int]$DarkBlobTriggerDownsampleMaxSide = 0,
     [switch]$NoTrtFallback,
     [switch]$OpenResult,
     [switch]$KeepExtraOutputs
@@ -126,6 +134,24 @@ if ($KnnMemoryBlock -gt 0) {
 }
 if (-not [string]::IsNullOrWhiteSpace($MapRebuildBackend)) {
     $Arguments += @("--map-rebuild-backend", $MapRebuildBackend)
+}
+if (-not [string]::IsNullOrWhiteSpace($AuxMapBackend)) {
+    $Arguments += @("--aux-map-backend", $AuxMapBackend)
+}
+if ($NoAuxMapFallback) {
+    $Arguments += "--no-aux-map-fallback"
+}
+if (-not [string]::IsNullOrWhiteSpace($DarkBlobBackend)) {
+    $Arguments += @("--dark-blob-backend", $DarkBlobBackend)
+}
+if ($NoDarkBlobBackendFallback) {
+    $Arguments += "--no-dark-blob-backend-fallback"
+}
+if ($EnableDarkBlobTrigger) {
+    $Arguments += "--enable-dark-blob-trigger"
+}
+if ($DarkBlobTriggerDownsampleMaxSide -gt 0) {
+    $Arguments += @("--dark-blob-trigger-downsample-max-side", "$DarkBlobTriggerDownsampleMaxSide")
 }
 if ($NoTrtFallback) {
     $Arguments += "--no-trt-fallback"

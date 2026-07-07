@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 import cv2
 import numpy as np
 import torch
@@ -49,6 +51,31 @@ def _pad_scipy_reflect_2d(
     return x
 
 
+def _reflect101_indices(length: int, pad_before: int, pad_after: int, device: torch.device) -> torch.Tensor:
+    if length <= 0:
+        raise ValueError("length must be positive")
+    if length == 1:
+        return torch.zeros(pad_before + length + pad_after, device=device, dtype=torch.long)
+    period = 2 * length - 2
+    indices = torch.arange(-pad_before, length + pad_after, device=device, dtype=torch.long)
+    indices = torch.remainder(indices, period)
+    return torch.where(indices >= length, period - indices, indices)
+
+
+def _pad_cv2_reflect101_2d(
+    x: torch.Tensor,
+    pad: tuple[int, int, int, int],
+) -> torch.Tensor:
+    left, right, top, bottom = pad
+    if left or right:
+        width_indices = _reflect101_indices(int(x.shape[-1]), left, right, x.device)
+        x = x.index_select(-1, width_indices)
+    if top or bottom:
+        height_indices = _reflect101_indices(int(x.shape[-2]), top, bottom, x.device)
+        x = x.index_select(-2, height_indices)
+    return x
+
+
 def gaussian_blur2d_torch(
     x: torch.Tensor,
     sigma: float,
@@ -71,6 +98,31 @@ def gaussian_blur2d_torch(
     out = _pad_scipy_reflect_2d(x, (radius, radius, 0, 0))
     out = F.conv2d(out, horizontal, groups=channels)
     out = _pad_scipy_reflect_2d(out, (0, 0, radius, radius))
+    return F.conv2d(out, vertical, groups=channels)
+
+
+def gaussian_blur2d_torch_reflect101(
+    x: torch.Tensor,
+    sigma: float,
+    truncate: float = 4.0,
+) -> torch.Tensor:
+    if sigma <= 0:
+        return x
+    if x.ndim != 4:
+        raise ValueError(f"Expected BxCxHxW tensor, got shape={tuple(x.shape)}")
+    kernel_1d = _torch_gaussian_kernel1d(
+        sigma,
+        device=x.device,
+        dtype=x.dtype,
+        truncate=truncate,
+    )
+    radius = kernel_1d.numel() // 2
+    channels = int(x.shape[1])
+    horizontal = kernel_1d.view(1, 1, 1, -1).repeat(channels, 1, 1, 1)
+    vertical = kernel_1d.view(1, 1, -1, 1).repeat(channels, 1, 1, 1)
+    out = _pad_cv2_reflect101_2d(x, (radius, radius, 0, 0))
+    out = F.conv2d(out, horizontal, groups=channels)
+    out = _pad_cv2_reflect101_2d(out, (0, 0, radius, radius))
     return F.conv2d(out, vertical, groups=channels)
 
 
@@ -161,6 +213,23 @@ def robust_normalize_map_torch(amap: torch.Tensor, eps: float = 1e-6) -> torch.T
     return torch.clamp((values - lo) / torch.clamp(hi - lo, min=float(eps)), min=0.0)
 
 
+def _normalize_residual_torch(
+    residual: torch.Tensor,
+    low_quantile: float,
+    high_quantile: float,
+    eps: float,
+) -> torch.Tensor:
+    lo = _linear_quantile_torch(residual, low_quantile)
+    hi = _linear_quantile_torch(residual, high_quantile)
+    return torch.clamp((residual - lo) / torch.clamp(hi - lo, min=float(eps)), min=0.0)
+
+
+def _gray_roi_tensor(gray: np.ndarray, roi: ValidROI, device: torch.device | str | None) -> torch.Tensor:
+    target_device = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    crop = np.ascontiguousarray(gray[roi.y1 : roi.y2, roi.x1 : roi.x2], dtype=np.float32)
+    return torch.from_numpy(crop).to(device=target_device, dtype=torch.float32).view(1, 1, crop.shape[0], crop.shape[1])
+
+
 def photometric_anomaly_crop(
     gray: np.ndarray,
     roi: ValidROI,
@@ -195,6 +264,31 @@ def photometric_anomaly_crop(
     return np.maximum((residual_crop - lo) / max(hi - lo, eps), 0.0).astype(np.float32)
 
 
+def photometric_anomaly_crop_torch(
+    gray: np.ndarray,
+    roi: ValidROI,
+    gaussian_sigma: float = 31.0,
+    dark_weight: float = 1.0,
+    bright_weight: float = 0.6,
+    low_quantile: float = 0.5,
+    high_quantile: float = 0.995,
+    eps: float = 1e-6,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    """Torch/GPU implementation of photometric_anomaly_crop with cv2-style reflect101 blur."""
+    crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2]
+    if crop.size == 0:
+        return crop.astype(np.float32)
+
+    x = _gray_roi_tensor(gray, roi, device)
+    background = gaussian_blur2d_torch_reflect101(x, sigma=float(gaussian_sigma))
+    dark = torch.clamp(background - x, min=0.0) * float(dark_weight)
+    bright = torch.clamp(x - background, min=0.0) * float(bright_weight)
+    residual = torch.maximum(dark, bright)
+    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
+    return normalized.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+
 def photometric_anomaly_map(
     gray: np.ndarray,
     roi: ValidROI,
@@ -221,6 +315,34 @@ def photometric_anomaly_map(
         return residual
     residual[roi.y1 : roi.y2, roi.x1 : roi.x2] = normalized_crop
     return residual.astype(np.float32)
+
+
+@lru_cache(maxsize=16)
+def _ellipse_offsets(kernel_px: int) -> tuple[tuple[int, int], ...]:
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(kernel_px), int(kernel_px)))
+    ys, xs = np.nonzero(kernel)
+    return tuple((int(y), int(x)) for y, x in zip(ys.tolist(), xs.tolist(), strict=True))
+
+
+def _ellipse_morph2d_torch(x: torch.Tensor, kernel_px: int, op: str) -> torch.Tensor:
+    radius = int(kernel_px) // 2
+    if op == "dilate":
+        padded = F.pad(x, (radius, radius, radius, radius), mode="constant", value=-float("inf"))
+        reducer = torch.maximum
+    elif op == "erode":
+        padded = F.pad(x, (radius, radius, radius, radius), mode="constant", value=float("inf"))
+        reducer = torch.minimum
+    else:
+        raise ValueError(f"Unsupported morphology op: {op}")
+
+    h, w = int(x.shape[-2]), int(x.shape[-1])
+    out: torch.Tensor | None = None
+    for y, x_offset in _ellipse_offsets(int(kernel_px)):
+        view = padded[..., y : y + h, x_offset : x_offset + w]
+        out = view.clone() if out is None else reducer(out, view)
+    if out is None:
+        raise ValueError("ellipse kernel has no active pixels")
+    return out
 
 
 def small_contrast_anomaly_crop(
@@ -251,6 +373,36 @@ def small_contrast_anomaly_crop(
     lo = linear_quantile(values, low_quantile)
     hi = linear_quantile(values, high_quantile)
     return np.maximum((residual_crop - lo) / max(hi - lo, eps), 0.0).astype(np.float32)
+
+
+def small_contrast_anomaly_crop_torch(
+    gray: np.ndarray,
+    roi: ValidROI,
+    kernel_px: int = 17,
+    dark_weight: float = 0.8,
+    bright_weight: float = 1.0,
+    low_quantile: float = 0.5,
+    high_quantile: float = 0.995,
+    eps: float = 1e-6,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    """Torch/GPU top-hat/black-hat using the same elliptical kernel shape as cv2."""
+    crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2]
+    if crop.size == 0:
+        return crop.astype(np.float32)
+
+    kernel_px = max(3, int(kernel_px))
+    kernel_px += 1 - kernel_px % 2
+    x = _gray_roi_tensor(gray, roi, device)
+    eroded = _ellipse_morph2d_torch(x, kernel_px, "erode")
+    opened = _ellipse_morph2d_torch(eroded, kernel_px, "dilate")
+    dilated = _ellipse_morph2d_torch(x, kernel_px, "dilate")
+    closed = _ellipse_morph2d_torch(dilated, kernel_px, "erode")
+    bright = torch.clamp(x - opened, min=0.0) * float(bright_weight)
+    dark = torch.clamp(closed - x, min=0.0) * float(dark_weight)
+    residual = torch.maximum(bright, dark)
+    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
+    return normalized.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
 
 
 def small_contrast_anomaly_map(

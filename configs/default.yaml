@@ -20,6 +20,8 @@ runtime:
   trt_768_engine: "artifacts/trt/steelad_embed_768_fp16.engine"
   trt_fallback_on_error: true
   compare_trt_pytorch: false
+  aux_map_backend: "cv2"  # cv2 | torch
+  aux_map_fallback_on_error: true
 
 data:
   normal_clean_dir: "D:/desktop/steelad/data/normal_clean"
@@ -175,6 +177,14 @@ postprocess:
     invalid_roi_overlap_max: 0.05
   dark_blob:
     enabled: false
+    backend: "cv2"  # cv2 | torch
+    backend_fallback_on_error: true
+    trigger:
+      enabled: false
+      downsample_max_side: 512
+      min_peak_contrast: 12.6
+      min_quantile_contrast: 9.0
+      contrast_quantile: 0.995
     background_sigma: 31.0
     contrast_quantile: 0.99
     min_contrast: 18.0

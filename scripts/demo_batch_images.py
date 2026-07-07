@@ -80,6 +80,23 @@ def _apply_patchcore_cli_overrides(cfg, args: argparse.Namespace) -> None:
         anomaly_cfg["rebuild_backend"] = args.map_rebuild_backend
 
 
+def _apply_postprocess_cli_overrides(cfg, args: argparse.Namespace) -> None:
+    if args.aux_map_backend is not None:
+        cfg.runtime["aux_map_backend"] = args.aux_map_backend
+    if args.no_aux_map_fallback:
+        cfg.runtime["aux_map_fallback_on_error"] = False
+    dark_blob_cfg = cfg.postprocess.setdefault("dark_blob", {})
+    if args.dark_blob_backend is not None:
+        dark_blob_cfg["backend"] = args.dark_blob_backend
+    if args.no_dark_blob_backend_fallback:
+        dark_blob_cfg["backend_fallback_on_error"] = False
+    trigger_cfg = dark_blob_cfg.setdefault("trigger", {})
+    if args.enable_dark_blob_trigger:
+        trigger_cfg["enabled"] = True
+    if args.dark_blob_trigger_downsample_max_side is not None:
+        trigger_cfg["downsample_max_side"] = int(args.dark_blob_trigger_downsample_max_side)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Quiet batch SteelAD demo runner.")
     parser.add_argument("--config", default="configs/default.yaml")
@@ -115,6 +132,12 @@ def main() -> None:
     parser.add_argument("--knn-query-block", type=int, default=None)
     parser.add_argument("--knn-memory-block", type=int, default=None)
     parser.add_argument("--map-rebuild-backend", choices=["cpu_scipy", "gpu_fused"], default=None)
+    parser.add_argument("--aux-map-backend", choices=["cv2", "torch"], default=None)
+    parser.add_argument("--no-aux-map-fallback", action="store_true")
+    parser.add_argument("--dark-blob-backend", choices=["cv2", "torch"], default=None)
+    parser.add_argument("--no-dark-blob-backend-fallback", action="store_true")
+    parser.add_argument("--enable-dark-blob-trigger", action="store_true")
+    parser.add_argument("--dark-blob-trigger-downsample-max-side", type=int, default=None)
     args = parser.parse_args()
 
     script_started = time.perf_counter()
@@ -158,6 +181,7 @@ def main() -> None:
         cfg.runtime["trt_fallback_on_error"] = False
     _apply_tiling_cli_overrides(cfg, args)
     _apply_patchcore_cli_overrides(cfg, args)
+    _apply_postprocess_cli_overrides(cfg, args)
     memory, memory_meta = load_memory_bank(args.memory_bank)
     engine = PatchCoreInferEngine(cfg, checkpoint=args.checkpoint, memory=memory)
     if torch.cuda.is_available():
@@ -316,6 +340,15 @@ def main() -> None:
         "knn_query_block": cfg.patchcore.get("knn", {}).get("query_block"),
         "knn_memory_block": cfg.patchcore.get("knn", {}).get("memory_block"),
         "map_rebuild_backend": cfg.patchcore.get("anomaly_map", {}).get("rebuild_backend", "cpu_scipy"),
+        "aux_map_backend": cfg.runtime.get("aux_map_backend", "cv2"),
+        "aux_map_fallback_on_error": bool(cfg.runtime.get("aux_map_fallback_on_error", True)),
+        "dark_blob_backend": cfg.postprocess.get("dark_blob", {}).get("backend", "cv2"),
+        "dark_blob_backend_fallback_on_error": bool(
+            cfg.postprocess.get("dark_blob", {}).get("backend_fallback_on_error", True)
+        ),
+        "dark_blob_trigger_enabled": bool(
+            cfg.postprocess.get("dark_blob", {}).get("trigger", {}).get("enabled", False)
+        ),
         "model_load_seconds": round(load_seconds, 3),
         "warmup_seconds": round(warmup_seconds, 3),
         "infer_images_seconds": round(infer_seconds, 3),

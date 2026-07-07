@@ -30,9 +30,11 @@ from steelad.patchcore.anomaly_map import (
     patch_scores_to_anomaly_map_tensors,
     patch_scores_to_anomaly_maps,
     photometric_anomaly_crop,
+    photometric_anomaly_crop_torch,
     robust_normalize_map,
     robust_normalize_map_torch,
     small_contrast_anomaly_crop,
+    small_contrast_anomaly_crop_torch,
 )
 from steelad.patchcore.knn import knn_l2_scores
 from steelad.patchcore.memory_bank import load_memory_bank
@@ -347,6 +349,9 @@ class PatchCoreInferEngine:
             cfg.patchcore.get("anomaly_map", {}).get("fallback_on_error", True)
         )
         self.map_rebuild_fallback_count = 0
+        self.aux_map_backend = str(cfg.runtime.get("aux_map_backend", "cv2")).lower()
+        self.aux_map_fallback_on_error = bool(cfg.runtime.get("aux_map_fallback_on_error", True))
+        self.aux_map_fallback_count = 0
         self._tile_tensor_buffers = _TileTensorBatchBuffers(
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
@@ -416,6 +421,9 @@ class PatchCoreInferEngine:
 
     def _use_gpu_map_rebuild(self) -> bool:
         return self.map_rebuild_backend in {"gpu_fused", "torch_gpu"} and self.device.type == "cuda"
+
+    def _use_torch_aux_maps(self) -> bool:
+        return self.aux_map_backend in {"torch", "torch_gpu", "gpu"} and self.device.type == "cuda"
 
     def _knn_scores(self, embeddings: torch.Tensor, batch_size: int, patch_count: int, embedding_dim: int) -> torch.Tensor:
         query = embeddings.reshape(batch_size * patch_count, embedding_dim)
@@ -591,36 +599,77 @@ class PatchCoreInferEngine:
     ) -> dict[str, tuple[np.ndarray, dict]]:
         crops: dict[str, tuple[np.ndarray, dict]] = {}
         amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
+        use_torch_aux = self._use_torch_aux_maps()
         photometric_cfg = amap_cfg.get("photometric", {})
         if photometric_cfg.get("enabled", False):
             with profiler.measure("aux_photometric"):
-                crops["photometric"] = (
-                    photometric_anomaly_crop(
-                        gray,
-                        roi,
-                        gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
-                        dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
-                        bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
-                        low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
-                        high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
-                    ),
-                    photometric_cfg,
-                )
+                if use_torch_aux:
+                    try:
+                        crops["photometric"] = (
+                            photometric_anomaly_crop_torch(
+                                gray,
+                                roi,
+                                gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
+                                dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
+                                bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
+                                low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
+                                high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
+                                device=self.device,
+                            ),
+                            photometric_cfg,
+                        )
+                    except Exception:
+                        if not self.aux_map_fallback_on_error:
+                            raise
+                        self.aux_map_fallback_count += 1
+                if "photometric" not in crops:
+                    crops["photometric"] = (
+                        photometric_anomaly_crop(
+                            gray,
+                            roi,
+                            gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
+                            dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
+                            bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
+                            low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
+                            high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
+                        ),
+                        photometric_cfg,
+                    )
         small_cfg = amap_cfg.get("small_contrast", {})
         if small_cfg.get("enabled", False):
             with profiler.measure("aux_small_contrast"):
-                crops["small_contrast"] = (
-                    small_contrast_anomaly_crop(
-                        gray,
-                        roi,
-                        kernel_px=int(small_cfg.get("kernel_px", 17)),
-                        dark_weight=float(small_cfg.get("dark_weight", 0.8)),
-                        bright_weight=float(small_cfg.get("bright_weight", 1.0)),
-                        low_quantile=float(small_cfg.get("low_quantile", 0.5)),
-                        high_quantile=float(small_cfg.get("high_quantile", 0.995)),
-                    ),
-                    small_cfg,
-                )
+                if use_torch_aux:
+                    try:
+                        crops["small_contrast"] = (
+                            small_contrast_anomaly_crop_torch(
+                                gray,
+                                roi,
+                                kernel_px=int(small_cfg.get("kernel_px", 17)),
+                                dark_weight=float(small_cfg.get("dark_weight", 0.8)),
+                                bright_weight=float(small_cfg.get("bright_weight", 1.0)),
+                                low_quantile=float(small_cfg.get("low_quantile", 0.5)),
+                                high_quantile=float(small_cfg.get("high_quantile", 0.995)),
+                                device=self.device,
+                            ),
+                            small_cfg,
+                        )
+                    except Exception:
+                        if not self.aux_map_fallback_on_error:
+                            raise
+                        self.aux_map_fallback_count += 1
+                if "small_contrast" not in crops:
+                    crops["small_contrast"] = (
+                        small_contrast_anomaly_crop(
+                            gray,
+                            roi,
+                            kernel_px=int(small_cfg.get("kernel_px", 17)),
+                            dark_weight=float(small_cfg.get("dark_weight", 0.8)),
+                            bright_weight=float(small_cfg.get("bright_weight", 1.0)),
+                            low_quantile=float(small_cfg.get("low_quantile", 0.5)),
+                            high_quantile=float(small_cfg.get("high_quantile", 0.995)),
+                        ),
+                        small_cfg,
+                    )
         return crops
 
     def _apply_auxiliary_crops(
@@ -765,6 +814,8 @@ class PatchCoreInferEngine:
             "knn_fallback_count": int(self.knn_fallback_count),
             "map_rebuild_backend": self.map_rebuild_backend,
             "map_rebuild_fallback_count": int(self.map_rebuild_fallback_count),
+            "aux_map_backend": self.aux_map_backend,
+            "aux_map_fallback_count": int(self.aux_map_fallback_count),
             "roi_xyxy": roi.as_xyxy(),
             "risk_intervals": [list(item) for item in risk_intervals],
             "scales": scale_stats,

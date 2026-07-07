@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+import torch
 
 from steelad.data.roi import ValidROI
+from steelad.patchcore.anomaly_map import gaussian_blur2d_torch_reflect101
 from steelad.postprocess.threshold import quantile_threshold
 from steelad.utils.array_stats import linear_quantile
 
@@ -51,12 +53,36 @@ def bbox_smaller_overlap(a: list[int], b: list[int]) -> float:
 
 
 def nms(proposals: list[Proposal], iou_thr: float) -> list[Proposal]:
-    proposals = sorted(proposals, key=lambda p: p.score, reverse=True)
-    kept: list[Proposal] = []
-    for proposal in proposals:
-        if all(bbox_iou(proposal.bbox_xyxy, kept_proposal.bbox_xyxy) < iou_thr for kept_proposal in kept):
-            kept.append(proposal)
-    return kept
+    if len(proposals) <= 1:
+        return list(proposals)
+
+    scores = np.asarray([proposal.score for proposal in proposals], dtype=np.float32)
+    boxes = np.asarray([proposal.bbox_xyxy for proposal in proposals], dtype=np.float32)
+    order = np.argsort(-scores, kind="stable")
+    kept_indices: list[int] = []
+    while order.size:
+        current = int(order[0])
+        kept_indices.append(current)
+        rest = order[1:]
+        if rest.size == 0:
+            break
+
+        current_box = boxes[current]
+        rest_boxes = boxes[rest]
+        ix1 = np.maximum(current_box[0], rest_boxes[:, 0])
+        iy1 = np.maximum(current_box[1], rest_boxes[:, 1])
+        ix2 = np.minimum(current_box[2], rest_boxes[:, 2])
+        iy2 = np.minimum(current_box[3], rest_boxes[:, 3])
+        inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+        current_area = max(0.0, current_box[2] - current_box[0]) * max(0.0, current_box[3] - current_box[1])
+        rest_area = np.maximum(0.0, rest_boxes[:, 2] - rest_boxes[:, 0]) * np.maximum(
+            0.0,
+            rest_boxes[:, 3] - rest_boxes[:, 1],
+        )
+        union = current_area + rest_area - inter
+        iou = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0.0)
+        order = rest[iou < iou_thr]
+    return [proposals[index] for index in kept_indices]
 
 
 def _measure(profiler: StageProfiler | None, stage: str):
@@ -102,6 +128,99 @@ def _odd_kernel_px(px: int) -> int:
     if px <= 1:
         return 0
     return px + 1 - px % 2
+
+
+def _dark_blob_trigger_cfg(dcfg: dict) -> dict:
+    trigger_cfg = dcfg.get("trigger", {})
+    if not isinstance(trigger_cfg, dict):
+        trigger_cfg = {}
+    legacy_enabled = dcfg.get("trigger_enabled", False)
+    return {**trigger_cfg, "enabled": bool(trigger_cfg.get("enabled", legacy_enabled))}
+
+
+def _dark_blob_trigger_passes(crop: np.ndarray, dcfg: dict) -> bool:
+    trigger_cfg = _dark_blob_trigger_cfg(dcfg)
+    if not trigger_cfg.get("enabled", False):
+        return True
+    if crop.size == 0:
+        return False
+
+    h, w = crop.shape
+    max_side = max(16, int(trigger_cfg.get("downsample_max_side", 512)))
+    scale = min(1.0, max_side / max(h, w))
+    if scale < 1.0:
+        small = cv2.resize(
+            crop,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = crop
+
+    sigma = float(dcfg.get("background_sigma", 31.0)) * scale
+    if sigma > 0:
+        background = cv2.GaussianBlur(
+            small,
+            (0, 0),
+            sigmaX=max(sigma, 0.1),
+            sigmaY=max(sigma, 0.1),
+            borderType=cv2.BORDER_REFLECT101,
+        )
+    else:
+        background = small
+    residual = np.maximum(background - small, 0.0).astype(np.float32)
+    if residual.size == 0:
+        return False
+
+    min_contrast = float(dcfg.get("min_contrast", 18.0))
+    peak_threshold = float(trigger_cfg.get("min_peak_contrast", min_contrast * 0.70))
+    if float(residual.max()) >= peak_threshold:
+        return True
+
+    quantile = float(trigger_cfg.get("contrast_quantile", 0.995))
+    quantile_threshold = float(trigger_cfg.get("min_quantile_contrast", min_contrast * 0.50))
+    return linear_quantile(residual, quantile) >= quantile_threshold
+
+
+def _dark_residual_crop_cv2(crop: np.ndarray, sigma: float) -> np.ndarray:
+    if sigma > 0:
+        background = cv2.GaussianBlur(
+            crop,
+            (0, 0),
+            sigmaX=sigma,
+            sigmaY=sigma,
+            borderType=cv2.BORDER_REFLECT101,
+        )
+    else:
+        background = crop
+    return np.maximum(background - crop, 0.0).astype(np.float32)
+
+
+def _dark_residual_crop_torch(crop: np.ndarray, sigma: float, device_name: str = "cuda") -> np.ndarray:
+    if not torch.cuda.is_available() and str(device_name).startswith("cuda"):
+        raise RuntimeError("CUDA is not available for torch dark_blob backend")
+    device = torch.device(device_name if torch.cuda.is_available() else "cpu")
+    x = torch.from_numpy(np.ascontiguousarray(crop, dtype=np.float32)).to(device=device).view(
+        1,
+        1,
+        crop.shape[0],
+        crop.shape[1],
+    )
+    background = gaussian_blur2d_torch_reflect101(x, sigma=float(sigma)) if sigma > 0 else x
+    residual = torch.clamp(background - x, min=0.0)
+    return residual.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+
+def _dark_residual_crop(crop: np.ndarray, dcfg: dict, sigma: float) -> np.ndarray:
+    backend = str(dcfg.get("backend", "cv2")).lower()
+    if backend not in {"torch", "torch_gpu", "gpu"}:
+        return _dark_residual_crop_cv2(crop, sigma)
+    try:
+        return _dark_residual_crop_torch(crop, sigma, str(dcfg.get("torch_device", "cuda")))
+    except Exception:
+        if not bool(dcfg.get("backend_fallback_on_error", True)):
+            raise
+        return _dark_residual_crop_cv2(crop, sigma)
 
 
 def proposals_from_anomaly_map(
@@ -197,19 +316,11 @@ def dark_blob_supplement_proposals(gray: np.ndarray, roi: ValidROI, cfg: dict) -
     crop = gray[ry1:ry2, rx1:rx2].astype(np.float32)
     if crop.size == 0:
         return []
+    if not _dark_blob_trigger_passes(crop, dcfg):
+        return []
 
     sigma = float(dcfg.get("background_sigma", 31.0))
-    if sigma > 0:
-        background = cv2.GaussianBlur(
-            crop,
-            (0, 0),
-            sigmaX=sigma,
-            sigmaY=sigma,
-            borderType=cv2.BORDER_REFLECT101,
-        )
-    else:
-        background = crop
-    dark_residual = np.maximum(background - crop, 0.0).astype(np.float32)
+    dark_residual = _dark_residual_crop(crop, dcfg, sigma)
 
     contrast_quantile = float(dcfg.get("contrast_quantile", 0.99))
     min_contrast = float(dcfg.get("min_contrast", 18.0))

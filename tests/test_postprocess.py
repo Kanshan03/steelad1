@@ -208,6 +208,108 @@ def test_dark_blob_supplement_is_disabled_by_default():
     assert dark_blob_supplement_proposals(gray, ValidROI(0, 0, 96, 64), cfg) == []
 
 
+def test_dark_blob_trigger_skips_low_contrast_roi():
+    gray = np.full((64, 96), 128, dtype=np.uint8)
+    cfg = {
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "border_exclusion_px": 0,
+            "roi_border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "dark_blob": {
+            "enabled": True,
+            "trigger": {"enabled": True, "downsample_max_side": 48},
+            "background_sigma": 9.0,
+            "min_contrast": 12.0,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+
+    assert dark_blob_supplement_proposals(gray, ValidROI(0, 0, 96, 64), cfg) == []
+
+
+def test_dark_blob_trigger_preserves_dark_blob_case():
+    gray = np.full((96, 160), 128, dtype=np.uint8)
+    gray[30:62, 112:140] = 82
+    cfg = {
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "border_exclusion_px": 0,
+            "roi_border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "dark_blob": {
+            "enabled": True,
+            "trigger": {"enabled": True, "downsample_max_side": 80},
+            "background_sigma": 9.0,
+            "contrast_quantile": 0.95,
+            "min_contrast": 12.0,
+            "min_area_px": 24,
+            "min_width_px": 4,
+            "min_height_px": 4,
+            "max_area_ratio": 0.2,
+            "max_aspect_ratio": 10.0,
+            "min_fill_ratio": 0.2,
+            "min_mean_contrast": 12.0,
+            "min_peak_contrast": 12.0,
+            "morph_close_px": 5,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+
+    proposals = dark_blob_supplement_proposals(gray, ValidROI(0, 0, 160, 96), cfg)
+
+    assert len(proposals) == 1
+
+
+def test_dark_blob_torch_backend_preserves_dark_blob_case_on_cpu():
+    gray = np.full((96, 160), 128, dtype=np.uint8)
+    gray[30:62, 112:140] = 82
+    cfg = {
+        "connected_components": {
+            "min_area_px": 10,
+            "min_width_px": 2,
+            "min_height_px": 2,
+            "max_area_ratio": 0.5,
+            "max_aspect_ratio": 20.0,
+            "border_exclusion_px": 0,
+            "roi_border_exclusion_px": 0,
+            "invalid_roi_overlap_max": 0.05,
+        },
+        "dark_blob": {
+            "enabled": True,
+            "backend": "torch",
+            "torch_device": "cpu",
+            "background_sigma": 9.0,
+            "contrast_quantile": 0.95,
+            "min_contrast": 12.0,
+            "min_area_px": 24,
+            "min_width_px": 4,
+            "min_height_px": 4,
+            "max_area_ratio": 0.2,
+            "max_aspect_ratio": 10.0,
+            "min_fill_ratio": 0.2,
+            "min_mean_contrast": 12.0,
+            "min_peak_contrast": 12.0,
+            "morph_close_px": 5,
+        },
+        "proposal": {"nms_iou": 0.3, "max_proposals_per_image": 5},
+    }
+
+    proposals = dark_blob_supplement_proposals(gray, ValidROI(0, 0, 160, 96), cfg)
+
+    assert len(proposals) == 1
+
+
 def test_dark_blob_supplement_replaces_overlapping_base_fragment():
     cfg = {
         "dark_blob": {"suppress_base_overlap_min": 0.75},
