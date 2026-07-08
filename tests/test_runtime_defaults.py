@@ -45,6 +45,26 @@ def test_fast_candidate_profile_enables_explicit_fast_path():
     assert cfg.classifier_bridge["batch_size"] == 128
 
 
+def test_risk_interval_profile_is_explicit_experiment():
+    default_cfg = load_config("configs/default.yaml")
+    fast_cfg = load_config("configs/default.yaml", "configs/profiles/fast_5070_candidate.yaml")
+    risk_cfg = load_config(
+        "configs/default.yaml",
+        "configs/profiles/fast_5070_candidate_risk_interval.yaml",
+    )
+
+    assert "risk_intervals" not in default_cfg.postprocess
+    assert "risk_intervals" not in fast_cfg.postprocess
+    assert risk_cfg.postprocess["risk_intervals"]["enabled"] is True
+    assert risk_cfg.postprocess["risk_intervals"]["expand_px"] == 384
+    assert risk_cfg.postprocess["risk_intervals"]["fallback_full_on_empty"] is True
+    assert risk_cfg.postprocess["risk_intervals"]["apply_to_connected_components"] is True
+    assert risk_cfg.postprocess["risk_intervals"]["apply_to_dark_blob"] is True
+    assert risk_cfg.patchcore["anomaly_map"]["photometric"]["enabled"] is True
+    assert risk_cfg.patchcore["anomaly_map"]["small_contrast"]["enabled"] is True
+    assert risk_cfg.postprocess["dark_blob"]["enabled"] is True
+
+
 def test_fast_review_profile_keeps_fast_path_and_review_outputs():
     cfg = load_config("configs/default.yaml", "configs/profiles/fast_5070_review.yaml")
 

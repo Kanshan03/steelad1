@@ -19,6 +19,7 @@ STAGE_NAMES = [
     "merge",
     "aux_photometric",
     "aux_small_contrast",
+    "risk_interval",
     "threshold",
     "cc",
     "nms",

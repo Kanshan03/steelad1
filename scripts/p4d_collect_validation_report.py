@@ -255,6 +255,9 @@ def _dataset_status(summary: dict[str, Any], rows: list[dict[str, Any]], dataset
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect P4-D validation slices into one report directory.")
     parser.add_argument("--root-dir", default="runs/p4d_fast_profile_validation")
+    parser.add_argument("--stage", default="p4d_fast_profile_validation")
+    parser.add_argument("--baseline-profile", default="configs/profiles/formal_5070_recall.yaml")
+    parser.add_argument("--candidate-profile", default="configs/profiles/fast_5070_candidate.yaml")
     parser.add_argument("--datasets", nargs="+", default=["key_set", "raw_300", "raw_500", "normal_val", "synthetic_val", "wide_large"])
     args = parser.parse_args()
 
@@ -414,10 +417,10 @@ def main() -> None:
         if value.get("available")
     )
     validation_summary = {
-        "stage": "p4d_fast_profile_validation",
+        "stage": args.stage,
         "root_dir": str(root_dir),
-        "baseline_profile": "configs/profiles/formal_5070_recall.yaml",
-        "candidate_profile": "configs/profiles/fast_5070_candidate.yaml",
+        "baseline_profile": args.baseline_profile,
+        "candidate_profile": args.candidate_profile,
         "datasets": dataset_reports,
         "overall": {
             "image_count": len(all_rows),

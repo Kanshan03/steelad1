@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import cv2
@@ -44,6 +45,7 @@ from steelad.postprocess.proposals import (
     Proposal,
     combine_with_supplement_proposals,
     dark_blob_supplement_proposals,
+    dark_residual_crop,
     proposals_from_anomaly_map,
 )
 from steelad.utils.array_stats import linear_quantile
@@ -188,6 +190,16 @@ def _risk_crop_to_intervals(
         return []
 
     column_scores = np.asarray(risk_crop, dtype=np.float32).max(axis=0)
+    return _risk_columns_to_intervals(column_scores, roi, image_width, cfg)
+
+
+def _risk_columns_to_intervals(
+    column_scores: np.ndarray,
+    roi: ValidROI,
+    image_width: int,
+    cfg: dict,
+) -> list[tuple[int, int]]:
+    column_scores = np.asarray(column_scores, dtype=np.float32)
     if column_scores.size == 0:
         return []
     quantile = float(cfg.get("risk_column_quantile", cfg.get("column_quantile", 0.90)))
@@ -195,7 +207,7 @@ def _risk_crop_to_intervals(
     threshold = max(min_score, linear_quantile(column_scores, quantile))
     mask = column_scores >= threshold
 
-    min_width = max(1, int(cfg.get("min_interval_width_px", 4)))
+    min_width = max(1, int(cfg.get("min_width_px", cfg.get("min_interval_width_px", 4))))
     expand = max(0, int(cfg.get("expand_px", 384)))
     intervals: list[tuple[int, int]] = []
     start: int | None = None
@@ -209,6 +221,15 @@ def _risk_crop_to_intervals(
     if start is not None and len(mask) - start >= min_width:
         intervals.append((roi.x1 + start - expand, roi.x1 + len(mask) + expand))
     return merge_x_intervals(intervals, roi.x1, min(roi.x2, image_width))
+
+
+def _normalize_risk_crop(crop: np.ndarray, cfg: dict) -> np.ndarray:
+    crop = np.asarray(crop, dtype=np.float32)
+    if crop.size == 0:
+        return crop
+    lo = linear_quantile(crop, float(cfg.get("low_quantile", 0.50)))
+    hi = linear_quantile(crop, float(cfg.get("high_quantile", 0.995)))
+    return np.maximum((crop - lo) / max(hi - lo, 1e-6), 0.0).astype(np.float32)
 
 
 def _full_map_from_roi_crop(shape_hw: tuple[int, int], roi: ValidROI, crop: np.ndarray) -> np.ndarray:
@@ -262,6 +283,67 @@ def _gray_risk_crop(gray: np.ndarray, roi: ValidROI, cfg: dict) -> np.ndarray:
     lo = linear_quantile(residual, float(cfg.get("low_quantile", 0.50)))
     hi = linear_quantile(residual, float(cfg.get("high_quantile", 0.995)))
     return np.maximum((residual - lo) / max(hi - lo, 1e-6), 0.0).astype(np.float32)
+
+
+def _dark_residual_risk_crop(gray: np.ndarray, roi: ValidROI, dcfg: dict, cfg: dict) -> np.ndarray:
+    crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2].astype(np.float32)
+    if crop.size == 0:
+        return crop
+
+    h, w = crop.shape
+    max_side = int(cfg.get("dark_residual_downsample_max_side", 512))
+    max_side = max(16, max_side)
+    scale = min(1.0, max_side / max(h, w))
+    if scale < 1.0:
+        small = cv2.resize(
+            crop,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = crop
+
+    sigma = float(dcfg.get("background_sigma", 31.0)) * scale
+    if sigma > 0:
+        background = cv2.GaussianBlur(
+            small,
+            (0, 0),
+            sigmaX=max(sigma, 0.1),
+            sigmaY=max(sigma, 0.1),
+            borderType=cv2.BORDER_REFLECT101,
+        )
+    else:
+        background = small
+    residual = np.maximum(background - small, 0.0).astype(np.float32)
+    if residual.shape != crop.shape:
+        residual = cv2.resize(residual, (w, h), interpolation=cv2.INTER_LINEAR)
+    return _normalize_risk_crop(residual, cfg)
+
+
+def _dark_residual_risk_columns(gray: np.ndarray, roi: ValidROI, dcfg: dict, cfg: dict) -> np.ndarray:
+    mode = str(cfg.get("dark_residual_mode", "column_min")).lower()
+    if mode != "downsampled_2d":
+        crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2].astype(np.float32)
+        if crop.size == 0:
+            return np.zeros((0,), dtype=np.float32)
+        columns = crop.mean(axis=0) if mode == "column_mean" else crop.min(axis=0)
+        sigma = float(dcfg.get("background_sigma", 31.0))
+        if sigma > 0:
+            background = cv2.GaussianBlur(
+                columns.reshape(1, -1),
+                (0, 0),
+                sigmaX=max(sigma, 0.1),
+                sigmaY=0,
+                borderType=cv2.BORDER_REFLECT101,
+            ).reshape(-1)
+        else:
+            background = columns
+        return _normalize_risk_crop(np.maximum(background - columns, 0.0), cfg)
+
+    risk_crop = _dark_residual_risk_crop(gray, roi, dcfg, cfg)
+    if risk_crop.size == 0:
+        return np.zeros((0,), dtype=np.float32)
+    return _normalize_risk_crop(risk_crop.max(axis=0), cfg)
 
 
 class _TileTensorBatchBuffers:
@@ -389,6 +471,11 @@ class PatchCoreInferEngine:
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
         )
+        self.last_auxiliary_crops: dict[str, tuple[np.ndarray, dict]] = {}
+        self.last_postprocess_risk_intervals: dict[str, object] = {
+            "enabled": False,
+            "intervals": [],
+        }
         self.last_stage_timing_ms = normalize_stage_timing_ms(None)
         self.last_tile_stats: dict[str, object] = {}
 
@@ -812,11 +899,129 @@ class PatchCoreInferEngine:
             fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "small_contrast")
         return fused
 
+    @staticmethod
+    def _risk_context_metadata(context: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in context.items() if key != "dark_residual_crop"}
+
+    def postprocess_risk_context(
+        self,
+        gray: np.ndarray,
+        roi: ValidROI,
+        amap: np.ndarray,
+        profiler: StageProfiler | None = None,
+    ) -> dict[str, object]:
+        risk_cfg = dict(self.cfg.postprocess.get("risk_intervals", {}))
+        enabled = bool(risk_cfg.get("enabled", False))
+        context: dict[str, object] = {
+            "enabled": enabled,
+            "intervals": [],
+            "cc_intervals": None,
+            "dark_blob_intervals": None,
+            "fallback_full_on_empty": False,
+            "coverage_ratio": 1.0,
+            "sources": [],
+            "dark_residual_precomputed": False,
+            "dark_residual_crop": None,
+        }
+        if not enabled:
+            self.last_postprocess_risk_intervals = self._risk_context_metadata(context)
+            return context
+
+        measure = profiler.measure("risk_interval") if profiler is not None else nullcontext()
+        with measure:
+            _h, w = gray.shape
+            risk_columns: list[np.ndarray] = []
+            sources: list[str] = []
+            if bool(risk_cfg.get("use_fused_map", True)):
+                fused_crop = np.asarray(amap[roi.y1 : roi.y2, roi.x1 : roi.x2], dtype=np.float32)
+                if fused_crop.size:
+                    risk_columns.append(_normalize_risk_crop(fused_crop.max(axis=0), risk_cfg))
+                else:
+                    risk_columns.append(np.zeros((0,), dtype=np.float32))
+                sources.append("fused_map")
+
+            aux_crops = self.last_auxiliary_crops
+            if bool(risk_cfg.get("use_photometric_map", True)) and "photometric" in aux_crops:
+                crop, _cfg = aux_crops["photometric"]
+                crop = np.asarray(crop, dtype=np.float32)
+                risk_columns.append(_normalize_risk_crop(crop.max(axis=0), risk_cfg))
+                sources.append("photometric")
+            if bool(risk_cfg.get("use_small_contrast_map", True)) and "small_contrast" in aux_crops:
+                crop, _cfg = aux_crops["small_contrast"]
+                crop = np.asarray(crop, dtype=np.float32)
+                risk_columns.append(_normalize_risk_crop(crop.max(axis=0), risk_cfg))
+                sources.append("small_contrast")
+
+            dark_residual: np.ndarray | None = None
+            dark_blob_cfg = dict(self.cfg.postprocess.get("dark_blob", {}))
+            if bool(risk_cfg.get("use_dark_residual", True)) and dark_blob_cfg.get("enabled", False):
+                risk_columns.append(_dark_residual_risk_columns(gray, roi, dark_blob_cfg, risk_cfg))
+                sources.append("dark_residual")
+
+                if bool(risk_cfg.get("precompute_dark_residual_for_dark_blob", False)):
+                    crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2].astype(np.float32)
+                    fallback_events: list[dict[str, object]] = []
+                    sigma = float(dark_blob_cfg.get("background_sigma", 31.0))
+                    dark_residual = dark_residual_crop(
+                        crop,
+                        dark_blob_cfg,
+                        sigma,
+                        fallback_events=fallback_events,
+                    )
+                    if fallback_events:
+                        self.dark_blob_fallback_count += len(fallback_events)
+                        for event in fallback_events:
+                            self._record_fallback(
+                                "dark_blob",
+                                str(event.get("requested", self.dark_blob_backend)),
+                                str(event.get("actual", "cv2")),
+                                str(event.get("reason", "")),
+                            )
+
+            intervals: list[tuple[int, int]] = []
+            valid_columns = [columns for columns in risk_columns if columns.size > 0]
+            if valid_columns:
+                risk_column_scores = np.maximum.reduce(valid_columns)
+                intervals = _risk_columns_to_intervals(risk_column_scores, roi, w, risk_cfg)
+
+            fallback_full = False
+            if not intervals and bool(risk_cfg.get("fallback_full_on_empty", True)):
+                intervals = [(roi.x1, roi.x2)]
+                fallback_full = True
+            intervals = merge_x_intervals(intervals, roi.x1, roi.x2)
+            width_px = int(sum(max(0, end - start) for start, end in intervals))
+            roi_width_px = max(1, roi.x2 - roi.x1)
+            apply_to_cc = bool(risk_cfg.get("apply_to_connected_components", True))
+            apply_to_dark_blob = bool(risk_cfg.get("apply_to_dark_blob", True))
+
+            context.update(
+                {
+                    "intervals": [list(item) for item in intervals],
+                    "cc_intervals": [list(item) for item in intervals] if apply_to_cc else None,
+                    "dark_blob_intervals": [list(item) for item in intervals] if apply_to_dark_blob else None,
+                    "fallback_full_on_empty": fallback_full,
+                    "interval_count": len(intervals),
+                    "interval_width_px": width_px,
+                    "roi_width_px": int(roi_width_px),
+                    "coverage_ratio": width_px / roi_width_px,
+                    "sources": sources,
+                    "apply_to_connected_components": apply_to_cc,
+                    "apply_to_dark_blob": apply_to_dark_blob,
+                    "dark_residual_precomputed": dark_residual is not None,
+                    "dark_residual_crop": dark_residual,
+                }
+            )
+
+        self.last_postprocess_risk_intervals = self._risk_context_metadata(context)
+        return context
+
     def dark_blob_supplement_proposals(
         self,
         gray: np.ndarray,
         roi: ValidROI,
         postprocess_cfg: dict,
+        x_intervals: list[tuple[int, int]] | None = None,
+        precomputed_dark_residual: np.ndarray | None = None,
     ) -> list[Proposal]:
         fallback_events: list[dict[str, object]] = []
         proposals = dark_blob_supplement_proposals(
@@ -824,6 +1029,8 @@ class PatchCoreInferEngine:
             roi,
             postprocess_cfg,
             fallback_events=fallback_events,
+            x_intervals=x_intervals,
+            precomputed_dark_residual=precomputed_dark_residual,
         )
         if fallback_events:
             self.dark_blob_fallback_count += len(fallback_events)
@@ -958,6 +1165,7 @@ class PatchCoreInferEngine:
                 fused = robust_normalize_map(fused)
         if aux_crops is None:
             aux_crops = self._auxiliary_crops(gray, roi, profiler)
+        self.last_auxiliary_crops = aux_crops
         fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
         self.last_tile_stats = {
             "strategy": strategy,
@@ -1125,9 +1333,22 @@ def infer_one_image(
     timing = merge_stage_timings_ms(profiler.snapshot_ms(), map_timing)
     roi = ValidROI(*roi_xyxy)
     post_profiler = StageProfiler(profile_enabled)
-    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=post_profiler)
+    risk_context = engine.postprocess_risk_context(gray, roi, amap, profiler=post_profiler)
+    proposals = proposals_from_anomaly_map(
+        amap,
+        roi,
+        cfg.postprocess,
+        profiler=post_profiler,
+        x_intervals=risk_context.get("cc_intervals"),
+    )
     with post_profiler.measure("dark_blob"):
-        dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+        dark_blob_proposals = engine.dark_blob_supplement_proposals(
+            gray,
+            roi,
+            cfg.postprocess,
+            x_intervals=risk_context.get("dark_blob_intervals"),
+            precomputed_dark_residual=risk_context.get("dark_residual_crop"),
+        )
     if dark_blob_proposals:
         proposals = combine_with_supplement_proposals(
             proposals,
@@ -1137,6 +1358,7 @@ def infer_one_image(
         )
     timing = merge_stage_timings_ms(timing, post_profiler.snapshot_ms())
     engine.last_tile_stats.update(engine.backend_observability())
+    engine.last_tile_stats["postprocess_risk_intervals"] = engine.last_postprocess_risk_intervals
 
     image_id = image_path.stem
     proposal_cfg = cfg.postprocess["proposal"]

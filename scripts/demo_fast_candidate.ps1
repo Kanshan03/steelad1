@@ -4,6 +4,7 @@ param(
     [string[]]$ImagePaths = @(),
     [string]$InputDir = "data/raw_unlabeled",
     [string]$OutDir = "",
+    [string]$Profile = "configs/profiles/fast_5070_candidate_risk_interval.yaml",
     [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [string]$Checkpoint = "artifacts/checkpoints/apc_feature_adapter.pt",
     [string]$ClassifierConfig = "configs/classifier.yaml",
@@ -104,16 +105,10 @@ function Update-FastProfileMetadata {
 }
 
 $ImageIds = Expand-ImageIdList $ImageIds
-$Profile = if ($ReviewMode) {
-    "configs/profiles/fast_5070_review.yaml"
-} else {
-    "configs/profiles/fast_5070_candidate.yaml"
-}
-
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
     $ModeName = if ($ReviewMode) { "review" } else { "candidate" }
-    $OutDir = "runs/fast_5070_${ModeName}/fixed7_$Stamp"
+    $OutDir = "runs/p4e_risk_interval_postprocess/${ModeName}_fixed7_$Stamp"
 }
 
 if (-not (Test-Path $PythonExe)) {
@@ -170,6 +165,7 @@ foreach ($ImagePath in $ImagePaths) {
 }
 if ($ReviewMode) {
     $Arguments += "--keep-extra-outputs"
+    $Arguments += @("--runtime-mode", "review")
 }
 if ($NoTrtFallback) {
     $Arguments += "--no-trt-fallback"

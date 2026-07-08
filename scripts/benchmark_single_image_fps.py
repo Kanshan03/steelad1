@@ -100,9 +100,22 @@ def _proposal_postprocess(
 ) -> tuple[int, dict[str, float]]:
     roi = ValidROI(*roi_xyxy)
     profiler = StageProfiler(profile_timing)
-    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=profiler)
+    risk_context = engine.postprocess_risk_context(gray, roi, amap, profiler=profiler)
+    proposals = proposals_from_anomaly_map(
+        amap,
+        roi,
+        cfg.postprocess,
+        profiler=profiler,
+        x_intervals=risk_context.get("cc_intervals"),
+    )
     with profiler.measure("dark_blob"):
-        dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+        dark_blob_proposals = engine.dark_blob_supplement_proposals(
+            gray,
+            roi,
+            cfg.postprocess,
+            x_intervals=risk_context.get("dark_blob_intervals"),
+            precomputed_dark_residual=risk_context.get("dark_residual_crop"),
+        )
     if dark_blob_proposals:
         proposals = combine_with_supplement_proposals(
             proposals,
@@ -110,6 +123,7 @@ def _proposal_postprocess(
             cfg.postprocess,
             profiler=profiler,
         )
+    engine.last_tile_stats["postprocess_risk_intervals"] = engine.last_postprocess_risk_intervals
     return len(proposals), profiler.snapshot_ms()
 
 

@@ -809,7 +809,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Validate baseline formal profile against fast candidate profile.")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--baseline-profile", default="configs/profiles/formal_5070_recall.yaml")
-    parser.add_argument("--candidate-profile", default="configs/profiles/fast_5070_candidate.yaml")
+    parser.add_argument("--candidate-profile", default="configs/profiles/fast_5070_candidate_risk_interval.yaml")
     parser.add_argument("--image-list", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--input-dir", default="data/raw_unlabeled")

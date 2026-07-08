@@ -3,13 +3,13 @@ param(
     [string]$ImagePath = "data/raw_unlabeled/1002.jpg",
     [string]$MemoryBank = "artifacts/memory_bank/memory_bank.pt",
     [string]$Checkpoint = "artifacts/checkpoints/apc_feature_adapter.pt",
-    [string]$Profile = "configs/profiles/fast_5070_candidate.yaml",
+    [string]$Profile = "configs/profiles/fast_5070_candidate_risk_interval.yaml",
     [string]$Trt512Engine = "artifacts/trt/steelad_embed_512_fp16.engine",
     [string]$Trt768Engine = "artifacts/trt/steelad_embed_768_fp16.engine",
     [int]$Warmup = 5,
     [int]$Repeats = 30,
     [int]$StageProfileRepeats = 5,
-    [string]$Output = "runs/fast_5070_candidate/benchmark_fps.json",
+    [string]$Output = "runs/p4e_risk_interval_postprocess/benchmark_fps.json",
     [switch]$AllowTrtFallback
 )
 
