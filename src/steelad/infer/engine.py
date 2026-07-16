@@ -47,9 +47,9 @@ from steelad.postprocess.proposals import (
     proposals_from_anomaly_map,
 )
 from steelad.utils.array_stats import linear_quantile
-from steelad.utils.jsonl import write_jsonl
+from steelad.utils.jsonl import serialize_jsonl, write_jsonl
 from steelad.utils.metadata import file_sha256, write_run_metadata
-from steelad.utils.profiling import StageProfiler, merge_stage_timings_ms, normalize_stage_timing_ms
+from steelad.utils.profiling import StageProfiler, merge_stage_timings_ms
 
 
 def _manifest_path(path: Path | None) -> str | None:
@@ -389,7 +389,7 @@ class PatchCoreInferEngine:
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
         )
-        self.last_stage_timing_ms = normalize_stage_timing_ms(None)
+        self.last_stage_timing_ms: dict[str, float] | None = None
         self.last_tile_stats: dict[str, object] = {}
 
     @staticmethod
@@ -667,7 +667,7 @@ class PatchCoreInferEngine:
                     tile_wh=tile_wh,
                     max_batch=max_batch_tiles,
                 )
-            with profiler.measure("h2d"):
+            with profiler.measure_gpu("h2d"):
                 x = self._tile_tensor_buffers.to_device(buffer_record, cpu_x)
             embeddings = self.feature_backend.infer_embeddings(
                 x,
@@ -681,9 +681,9 @@ class PatchCoreInferEngine:
                     f"Embedding patch count mismatch for scale={scale['name']}: "
                     f"patch_count={patch_count}, grid_hw={grid_hw}"
                 )
-            with profiler.measure("knn"):
+            with profiler.measure_gpu("knn"):
                 patch_scores = self._knn_scores(embeddings, batch_size, patch_count, embedding_dim)
-            with profiler.measure("map_interpolate"):
+            with profiler.measure_gpu("map_interpolate"):
                 tile_maps.extend(
                     self._patch_scores_to_tile_maps(
                         patch_scores,
@@ -693,7 +693,7 @@ class PatchCoreInferEngine:
                         use_gpu_rebuild=use_gpu_rebuild,
                     )
                 )
-        with profiler.measure("map_merge"):
+        with profiler.measure_gpu("map_merge"):
             scale_map = self._merge_tile_maps(
                 tile_maps,
                 tiles,
@@ -715,7 +715,7 @@ class PatchCoreInferEngine:
         aux_enabled = bool(photometric_cfg.get("enabled", False) or small_cfg.get("enabled", False))
         use_torch_aux = self._use_torch_aux_maps() if aux_enabled else False
         if photometric_cfg.get("enabled", False):
-            with profiler.measure("aux_photometric"):
+            with profiler.measure_gpu("aux_photometric"):
                 if use_torch_aux:
                     try:
                         crops["photometric"] = (
@@ -756,7 +756,7 @@ class PatchCoreInferEngine:
                         photometric_cfg,
                     )
         if small_cfg.get("enabled", False):
-            with profiler.measure("aux_small_contrast"):
+            with profiler.measure_gpu("aux_small_contrast"):
                 if use_torch_aux:
                     try:
                         crops["small_contrast"] = (
@@ -863,7 +863,12 @@ class PatchCoreInferEngine:
         return_timing: bool = False,
     ) -> tuple[np.ndarray, list[int]] | tuple[np.ndarray, list[int], dict[str, float]]:
         profile_enabled = self._profile_enabled(profile_timing)
-        profiler = StageProfiler(profile_enabled, sync=self._sync if profile_sync else None)
+        profiler = StageProfiler(
+            profile_enabled,
+            sync=self._sync if profile_sync else None,
+            cuda_device=self.device,
+            nvtx=profile_enabled,
+        )
         h, w = gray.shape
         with profiler.measure("roi"):
             roi = detect_valid_roi(gray, **self.cfg.roi)
@@ -946,7 +951,7 @@ class PatchCoreInferEngine:
         else:
             raise ValueError(f"Unsupported tiling.strategy: {strategy}")
 
-        with profiler.measure("map_merge"):
+        with profiler.measure_gpu("map_merge"):
             if not scale_maps:
                 fused = np.zeros((h, w), dtype=np.float32)
             elif _maps_are_tensors(scale_maps):
@@ -960,6 +965,7 @@ class PatchCoreInferEngine:
             aux_crops = self._auxiliary_crops(gray, roi, profiler)
         fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
         self.last_tile_stats = {
+            "image_shape_hw": [int(h), int(w)],
             "strategy": strategy,
             "knn_backend": self.knn_backend,
             "knn_backend_actual": self._actual_backend("knn", self.knn_backend),
@@ -982,10 +988,10 @@ class PatchCoreInferEngine:
         }
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
-        timing = profiler.snapshot_ms()
+        timing = profiler.snapshot_ms() if profile_enabled else None
         self.last_stage_timing_ms = timing
         if return_timing:
-            return fused, roi.as_xyxy(), timing
+            return fused, roi.as_xyxy(), timing or {}
         return fused, roi.as_xyxy()
 
     @torch.inference_mode()
@@ -1004,13 +1010,17 @@ class PatchCoreInferEngine:
             gray,
             profile_timing=profile_enabled,
             profile_sync=profile_sync,
-            return_timing=True,
+            return_timing=profile_enabled,
         )
-        amap, roi_xyxy, array_timing = result
-        timing = merge_stage_timings_ms(profiler.snapshot_ms(), array_timing)
+        if profile_enabled:
+            amap, roi_xyxy, array_timing = result
+            timing = merge_stage_timings_ms(profiler.snapshot_ms(), array_timing)
+        else:
+            amap, roi_xyxy = result
+            timing = None
         self.last_stage_timing_ms = timing
         if return_timing:
-            return amap, roi_xyxy, timing
+            return amap, roi_xyxy, timing or {}
         return amap, roi_xyxy
 
 
@@ -1100,6 +1110,35 @@ def _proposal_row(
     }
 
 
+def materialize_crop_images(
+    gray: np.ndarray,
+    rows: list[dict],
+    crop_images: dict[str, np.ndarray] | None = None,
+) -> int:
+    rgb: np.ndarray | None = None
+    materialized = 0
+    for row in rows:
+        if row.get("empty"):
+            continue
+        crop_path_value = row.get("crop_path")
+        if crop_path_value is None and crop_images is None:
+            continue
+        crop_bbox = row.get("crop_bbox_xyxy")
+        if crop_bbox is None:
+            raise ValueError(f"Missing crop bbox for proposal_id={row.get('proposal_id')}")
+        if rgb is None:
+            rgb = gray_to_rgb(gray)
+        crop_arr = crop_rgb(rgb, [int(value) for value in crop_bbox])
+        if crop_arr.size == 0:
+            raise ValueError(f"Empty crop for proposal_id={row.get('proposal_id')}, bbox={row.get('bbox_xyxy')}")
+        if crop_path_value is not None:
+            save_rgb(Path(str(crop_path_value)), crop_arr)
+        if crop_images is not None:
+            crop_images[str(row["proposal_id"])] = crop_arr
+        materialized += 1
+    return materialized
+
+
 def infer_one_image(
     cfg: Config,
     engine: PatchCoreInferEngine,
@@ -1109,104 +1148,163 @@ def infer_one_image(
     profile_sync: bool = False,
     return_timing: bool = False,
     crop_images: dict[str, np.ndarray] | None = None,
+    serialized_jsonl_out: list[str] | None = None,
 ) -> list[dict] | tuple[list[dict], dict[str, float]]:
     image_path = Path(image_path).resolve()
     out_dir = Path(out_dir).resolve()
     profile_enabled = _config_profile_enabled(cfg, profile_timing)
-    profiler = StageProfiler(profile_enabled)
-    with profiler.measure("read_gray"):
-        gray = load_gray(image_path)
-    amap, roi_xyxy, map_timing = engine.infer_image_array(
-        gray,
-        profile_timing=profile_enabled,
-        profile_sync=profile_sync,
-        return_timing=True,
-    )
-    timing = merge_stage_timings_ms(profiler.snapshot_ms(), map_timing)
-    roi = ValidROI(*roi_xyxy)
-    post_profiler = StageProfiler(profile_enabled)
-    proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=post_profiler)
-    with post_profiler.measure("dark_blob"):
-        dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
-    if dark_blob_proposals:
-        proposals = combine_with_supplement_proposals(
-            proposals,
-            dark_blob_proposals,
-            cfg.postprocess,
-            profiler=post_profiler,
-        )
-    timing = merge_stage_timings_ms(timing, post_profiler.snapshot_ms())
-    engine.last_tile_stats.update(engine.backend_observability())
+    boundary_profiler = StageProfiler(profile_enabled)
+    read_profiler = StageProfiler(profile_enabled)
+    map_timing: dict[str, float] | None = None
+    post_timing: dict[str, float] | None = None
+    serialized_buffer: str | None = None
 
-    image_id = image_path.stem
-    proposal_cfg = cfg.postprocess["proposal"]
-    default_padding = int(proposal_cfg.get("padding_px", 24))
-    outputs = _postprocess_output_flags(cfg)
-    heatmap_path = out_dir / "heatmaps" / f"{image_id}.png" if outputs["save_heatmaps"] else None
-    overlay_path = out_dir / "overlays" / f"{image_id}.png" if outputs["save_overlay"] else None
-    draw_profiler = StageProfiler(profile_enabled)
-    if heatmap_path is not None or overlay_path is not None:
-        with draw_profiler.measure("draw"):
-            if heatmap_path is not None:
-                _save_heatmap(heatmap_path, amap)
-            if overlay_path is not None:
-                _save_overlay(overlay_path, gray, amap, proposals)
-    timing = merge_stage_timings_ms(timing, draw_profiler.snapshot_ms())
+    with boundary_profiler.measure("candidate_online"):
+        with read_profiler.measure("read_decode"):
+            gray = load_gray(image_path)
+        if profile_enabled:
+            read_profiler.add_ms("read_gray", read_profiler.snapshot_ms()["read_decode_ms"])
 
-    rows: list[dict] = []
-    if not proposals:
-        rows.append(_proposal_row(image_path, image_id, roi_xyxy, None, 0, None, None, heatmap_path, default_padding))
-        if return_timing:
-            return rows, timing
-        return rows
-
-    rgb: np.ndarray | None = None
-    crop_profiler = StageProfiler(profile_enabled)
-    for i, proposal in enumerate(proposals):
-        padding = adaptive_padding_for_bbox(proposal.bbox_xyxy, proposal_cfg)
-        proposal_id = f"{image_id}_p{i:02d}"
-        crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg" if outputs["save_crops"] else None
-        mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png" if outputs["save_masks"] else None
-        with crop_profiler.measure("crop"):
-            if crop_path is not None or crop_images is not None:
-                if rgb is None:
-                    rgb = gray_to_rgb(gray)
-                crop_bbox_xyxy = expand_bbox(proposal.bbox_xyxy, padding, (gray.shape[1], gray.shape[0]), clip_xyxy=roi_xyxy)
-                crop_arr = crop_rgb(rgb, crop_bbox_xyxy)
-                if crop_arr.size == 0:
-                    raise ValueError(f"Empty crop for proposal_id={proposal_id}, bbox={proposal.bbox_xyxy}")
-                if crop_path is not None:
-                    save_rgb(crop_path, crop_arr)
-                if crop_images is not None:
-                    crop_images[proposal_id] = crop_arr
+        with boundary_profiler.measure("candidate_kernel"):
+            map_result = engine.infer_image_array(
+                gray,
+                profile_timing=profile_enabled,
+                profile_sync=profile_sync,
+                return_timing=profile_enabled,
+            )
+            if profile_enabled:
+                amap, roi_xyxy, map_timing = map_result
             else:
-                crop_bbox_xyxy = expand_bbox(proposal.bbox_xyxy, padding, (gray.shape[1], gray.shape[0]), clip_xyxy=roi_xyxy)
-            if mask_path is not None:
+                amap, roi_xyxy = map_result
+            roi = ValidROI(*roi_xyxy)
+            post_profiler = StageProfiler(profile_enabled)
+            with post_profiler.measure("proposal_finalize"):
+                proposals = proposals_from_anomaly_map(amap, roi, cfg.postprocess, profiler=post_profiler)
+                with post_profiler.measure("dark_blob"):
+                    dark_blob_proposals = engine.dark_blob_supplement_proposals(gray, roi, cfg.postprocess)
+                if dark_blob_proposals:
+                    proposals = combine_with_supplement_proposals(
+                        proposals,
+                        dark_blob_proposals,
+                        cfg.postprocess,
+                        profiler=post_profiler,
+                    )
+
+                engine.last_tile_stats.update(engine.backend_observability())
+                image_id = image_path.stem
+                proposal_cfg = cfg.postprocess["proposal"]
+                default_padding = int(proposal_cfg.get("padding_px", 24))
+                outputs = _postprocess_output_flags(cfg)
+                heatmap_path = out_dir / "heatmaps" / f"{image_id}.png" if outputs["save_heatmaps"] else None
+                overlay_path = out_dir / "overlays" / f"{image_id}.png" if outputs["save_overlay"] else None
+
+                rows: list[dict] = []
+                if not proposals:
+                    rows.append(
+                        _proposal_row(
+                            image_path,
+                            image_id,
+                            roi_xyxy,
+                            None,
+                            0,
+                            None,
+                            None,
+                            heatmap_path,
+                            default_padding,
+                        )
+                    )
+                else:
+                    for i, proposal in enumerate(proposals):
+                        padding = adaptive_padding_for_bbox(proposal.bbox_xyxy, proposal_cfg)
+                        crop_path = out_dir / "crops" / f"{image_id}_p{i:02d}.jpg" if outputs["save_crops"] else None
+                        mask_path = out_dir / "masks" / f"{image_id}_p{i:02d}.png" if outputs["save_masks"] else None
+                        crop_bbox_xyxy = expand_bbox(
+                            proposal.bbox_xyxy,
+                            padding,
+                            (gray.shape[1], gray.shape[0]),
+                            clip_xyxy=roi_xyxy,
+                        )
+                        rows.append(
+                            _proposal_row(
+                                image_path,
+                                image_id,
+                                roi_xyxy,
+                                proposal,
+                                i,
+                                crop_path,
+                                mask_path,
+                                heatmap_path,
+                                padding,
+                                crop_bbox_xyxy,
+                            )
+                        )
+            if profile_enabled:
+                post_timing = post_profiler.snapshot_ms()
+
+        if profile_enabled or serialized_jsonl_out is not None:
+            with boundary_profiler.measure("serialize_json"):
+                serialized_buffer = serialize_jsonl(rows)
+
+    timing: dict[str, float] | None
+    if profile_enabled:
+        timing = merge_stage_timings_ms(
+            read_profiler.snapshot_ms(),
+            map_timing,
+            post_timing,
+            boundary_profiler.snapshot_ms(),
+        )
+        timing["roi_tiling_ms"] = timing["roi_ms"] + timing["tile_extract_ms"]
+        timing["candidate_gpu_core_ms"] = sum(
+            timing[key]
+            for key in (
+                "h2d_ms",
+                "backbone_ms",
+                "embedding_ms",
+                "knn_ms",
+                "map_interpolate_ms",
+                "map_merge_ms",
+                "aux_photometric_ms",
+                "aux_small_contrast_ms",
+            )
+        )
+        timing["candidate_commit_ms"] = timing["candidate_online_ms"]
+    else:
+        timing = None
+
+    if serialized_jsonl_out is not None:
+        if serialized_buffer is None:
+            serialized_buffer = serialize_jsonl(rows)
+        serialized_jsonl_out.append(serialized_buffer)
+
+    output_profiler = StageProfiler(profile_enabled)
+    with output_profiler.measure("materialize_crop_images"):
+        materialize_crop_images(gray, rows, crop_images=crop_images)
+    if profile_enabled:
+        output_profiler.add_ms(
+            "crop",
+            output_profiler.snapshot_ms()["materialize_crop_images_ms"],
+        )
+    with output_profiler.measure("draw"):
+        if heatmap_path is not None:
+            _save_heatmap(heatmap_path, amap)
+        if overlay_path is not None:
+            _save_overlay(overlay_path, gray, amap, proposals)
+        for row, proposal in zip((row for row in rows if not row.get("empty")), proposals, strict=True):
+            mask_path_value = row.get("mask_path")
+            if mask_path_value is not None:
                 _save_proposal_mask(
-                    mask_path,
+                    Path(str(mask_path_value)),
                     amap,
                     proposal.bbox_xyxy,
-                    padding,
+                    int(row["padding"]),
                     cfg.postprocess["threshold"].get("min_score", 0.4),
                     clip_xyxy=roi_xyxy,
                 )
-        rows.append(
-            _proposal_row(
-                image_path,
-                image_id,
-                roi_xyxy,
-                proposal,
-                i,
-                crop_path,
-                mask_path,
-                heatmap_path,
-                padding,
-                crop_bbox_xyxy,
-            )
-        )
-    timing = merge_stage_timings_ms(timing, crop_profiler.snapshot_ms())
+    if profile_enabled:
+        assert timing is not None
+        timing = merge_stage_timings_ms(timing, output_profiler.snapshot_ms())
     if return_timing:
-        return rows, timing
+        return rows, timing or {}
     return rows
 
 

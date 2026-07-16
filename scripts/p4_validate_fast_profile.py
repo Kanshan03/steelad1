@@ -267,6 +267,10 @@ def _run_profile(
                 "image_path": str(image_path),
                 "proposal_count": sum(1 for row in image_rows if not row.get("empty")),
                 "infer_seconds": elapsed,
+                "candidate_kernel_seconds": float(timing["candidate_kernel_ms"]) / 1000.0,
+                "candidate_online_seconds": float(timing["candidate_online_ms"]) / 1000.0,
+                "materialize_crop_images_seconds": float(timing["materialize_crop_images_ms"]) / 1000.0,
+                "serialize_json_seconds": float(timing["serialize_json_ms"]) / 1000.0,
                 "stage_timing_ms": timing,
                 "tile_stats": engine.last_tile_stats,
             }
@@ -274,7 +278,9 @@ def _run_profile(
     infer_seconds = time.perf_counter() - started
 
     proposals_path = run_dir / "proposals.jsonl"
+    commit_started = time.perf_counter()
     write_jsonl(proposals_path, rows)
+    commit_json_seconds = time.perf_counter() - commit_started
 
     classified_path = run_dir / "classified_proposals.jsonl"
     classifier_stats: dict[str, Any]
@@ -314,6 +320,27 @@ def _run_profile(
         "proposal_count": sum(item["proposal_count"] for item in per_image),
         "infer_seconds": infer_seconds,
         "infer_seconds_per_image": infer_seconds / max(image_count, 1),
+        "candidate_kernel_seconds_per_image": sum(
+            item["candidate_kernel_seconds"] for item in per_image
+        )
+        / max(image_count, 1),
+        "candidate_online_seconds_per_image": sum(
+            item["candidate_online_seconds"] for item in per_image
+        )
+        / max(image_count, 1),
+        "materialize_crop_images_seconds_per_image": sum(
+            item["materialize_crop_images_seconds"] for item in per_image
+        )
+        / max(image_count, 1),
+        "serialize_json_seconds_per_image": sum(
+            item["serialize_json_seconds"] for item in per_image
+        )
+        / max(image_count, 1),
+        "commit_json_seconds": commit_json_seconds,
+        "candidate_commit_seconds_per_image": (
+            sum(item["candidate_online_seconds"] for item in per_image) + commit_json_seconds
+        )
+        / max(image_count, 1),
         "per_image": per_image,
         "stage_timing_ms_total": stage_total,
         "stage_timing_ms_mean_per_image": divide_stage_timing_ms(stage_total, image_count),

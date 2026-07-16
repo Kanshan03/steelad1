@@ -46,9 +46,10 @@ class PyTorchEmbeddingBackend:
             features = self.backbone(x)
             return make_patch_embeddings(features, normalize=self.normalize)
 
-        with profiler.measure("backbone"):
+        measure_gpu = getattr(profiler, "measure_gpu", profiler.measure)
+        with measure_gpu("backbone"):
             features = self.backbone(x)
-        with profiler.measure("embedding"):
+        with measure_gpu("embedding"):
             return make_patch_embeddings(features, normalize=self.normalize)
 
     def actual_backend(self) -> str:
@@ -213,7 +214,8 @@ class TensorRTEmbeddingBackend:
         try:
             if profiler is None:
                 return self._infer_trt(x, scale_name)
-            with profiler.measure("backbone"):
+            measure_gpu = getattr(profiler, "measure_gpu", profiler.measure)
+            with measure_gpu("backbone"):
                 return self._infer_trt(x, scale_name)
         except Exception as exc:
             return self._fallback(x, scale_name, profiler, exc)

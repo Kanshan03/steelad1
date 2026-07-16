@@ -231,6 +231,12 @@ def main() -> None:
                 "image": str(image_path),
                 "proposal_count": image_proposals,
                 "infer_seconds": round(image_seconds, 3),
+                "candidate_kernel_seconds": image_stage_timing["candidate_kernel_ms"] / 1000.0,
+                "candidate_online_seconds": image_stage_timing["candidate_online_ms"] / 1000.0,
+                "materialize_crop_images_seconds": image_stage_timing[
+                    "materialize_crop_images_ms"
+                ]
+                / 1000.0,
                 "stage_timing_ms": image_stage_timing,
                 "tile_stats": engine.last_tile_stats,
             }
@@ -239,7 +245,9 @@ def main() -> None:
             print(f"  {index}/{len(image_paths)} {image_path.name}: {image_seconds:.3f}s, proposals={image_proposals}")
 
     manifest_path = out_dir / "proposals.jsonl"
+    commit_started = time.perf_counter()
     write_jsonl(manifest_path, rows)
+    commit_json_seconds = time.perf_counter() - commit_started
     infer_seconds = time.perf_counter() - infer_started
     proposal_count = sum(item["proposal_count"] for item in per_image)
     backend_observability = engine.backend_observability(speed_sensitive=False)
@@ -355,6 +363,19 @@ def main() -> None:
         "model_load_seconds": round(load_seconds, 3),
         "warmup_seconds": round(warmup_seconds, 3),
         "infer_images_seconds": round(infer_seconds, 3),
+        "commit_json_seconds": commit_json_seconds,
+        "candidate_kernel_seconds_per_image": sum(
+            item["candidate_kernel_seconds"] for item in per_image
+        )
+        / max(len(image_paths), 1),
+        "candidate_online_seconds_per_image": sum(
+            item["candidate_online_seconds"] for item in per_image
+        )
+        / max(len(image_paths), 1),
+        "candidate_commit_seconds_per_image": (
+            sum(item["candidate_online_seconds"] for item in per_image) + commit_json_seconds
+        )
+        / max(len(image_paths), 1),
         "classifier_seconds": round(classifier_seconds, 3),
         "draw_outputs_seconds": round(draw_seconds, 3),
         "total_script_seconds": round(total_seconds, 3),

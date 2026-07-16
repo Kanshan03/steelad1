@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 STAGE_NAMES = [
     "read_gray",
@@ -32,6 +33,16 @@ STAGE_NAMES = [
     "classifier_post",
     "draw",
     "draw_outputs",
+    "read_decode",
+    "roi_tiling",
+    "candidate_gpu_core",
+    "proposal_finalize",
+    "materialize_crop_images",
+    "serialize_json",
+    "commit_json",
+    "candidate_kernel",
+    "candidate_online",
+    "candidate_commit",
 ]
 
 STAGE_TIMING_KEYS = [f"{stage}_ms" for stage in STAGE_NAMES]
@@ -70,35 +81,96 @@ def divide_stage_timing_ms(timing: dict[str, float], denominator: int) -> dict[s
 
 
 class StageProfiler:
-    def __init__(self, enabled: bool, sync: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        enabled: bool,
+        sync: Callable[[], None] | None = None,
+        cuda_device: Any | None = None,
+        nvtx: bool = False,
+    ):
         self.enabled = bool(enabled)
         self._sync = sync
-        self._timing = empty_stage_timing_ms()
+        self._timing = empty_stage_timing_ms() if self.enabled else None
+        self._torch: Any | None = None
+        self._cuda_device = None
+        self._cuda_records: list[tuple[str, Any, Any]] | None = None
+        self._nvtx = False
+        if self.enabled and cuda_device is not None:
+            import torch
+
+            device = torch.device(cuda_device)
+            if device.type == "cuda" and torch.cuda.is_available():
+                self._torch = torch
+                self._cuda_device = device
+                self._cuda_records = []
+                self._nvtx = bool(nvtx)
+
+    def _key(self, stage: str) -> str:
+        key = f"{stage}_ms"
+        if key not in STAGE_TIMING_KEYS:
+            raise KeyError(f"Unknown profiling stage: {stage}")
+        return key
 
     def add_ms(self, stage: str, elapsed_ms: float) -> None:
-        key = f"{stage}_ms"
-        if key not in self._timing:
-            raise KeyError(f"Unknown profiling stage: {stage}")
-        if self.enabled:
-            self._timing[key] += float(elapsed_ms)
+        if not self.enabled:
+            return
+        key = self._key(stage)
+        assert self._timing is not None
+        self._timing[key] += float(elapsed_ms)
 
     @contextmanager
     def measure(self, stage: str) -> Iterator[None]:
-        key = f"{stage}_ms"
-        if key not in self._timing:
-            raise KeyError(f"Unknown profiling stage: {stage}")
         if not self.enabled:
             yield
             return
+        key = self._key(stage)
         if self._sync is not None:
             self._sync()
-        started = time.perf_counter()
+        started_ns = time.perf_counter_ns()
         try:
             yield
         finally:
             if self._sync is not None:
                 self._sync()
-            self._timing[key] += (time.perf_counter() - started) * 1000.0
+            assert self._timing is not None
+            self._timing[key] += (time.perf_counter_ns() - started_ns) / 1_000_000.0
+
+    @contextmanager
+    def measure_gpu(self, stage: str) -> Iterator[None]:
+        if not self.enabled:
+            yield
+            return
+        key = self._key(stage)
+        if self._torch is None or self._cuda_records is None:
+            with self.measure(stage):
+                yield
+            return
+
+        start = self._torch.cuda.Event(enable_timing=True)
+        end = self._torch.cuda.Event(enable_timing=True)
+        if self._nvtx:
+            self._torch.cuda.nvtx.range_push(f"steelad::{stage}")
+        start.record(self._torch.cuda.current_stream(self._cuda_device))
+        try:
+            yield
+        finally:
+            end.record(self._torch.cuda.current_stream(self._cuda_device))
+            if self._nvtx:
+                self._torch.cuda.nvtx.range_pop()
+            self._cuda_records.append((key, start, end))
+
+    def _resolve_cuda_events(self) -> None:
+        if self._torch is None or not self._cuda_records:
+            return
+        self._torch.cuda.synchronize(self._cuda_device)
+        assert self._timing is not None
+        for key, start, end in self._cuda_records:
+            self._timing[key] += float(start.elapsed_time(end))
+        self._cuda_records.clear()
 
     def snapshot_ms(self) -> dict[str, float]:
+        if not self.enabled:
+            return {}
+        self._resolve_cuda_events()
+        assert self._timing is not None
         return dict(self._timing)
