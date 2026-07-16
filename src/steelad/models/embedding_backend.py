@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -65,6 +65,17 @@ class _TensorRTSession:
     output_name: str
     input_dtype: torch.dtype
     output_dtype: torch.dtype
+    output_buffers: dict[tuple[int, ...], torch.Tensor] = field(default_factory=dict)
+    current_input_shape: tuple[int, ...] | None = None
+    current_output_shape: tuple[int, ...] | None = None
+    bound_input_ptr: int | None = None
+    bound_output_ptr: int | None = None
+    set_shape_count: int = 0
+    get_shape_count: int = 0
+    input_binding_count: int = 0
+    output_binding_count: int = 0
+    output_allocation_count: int = 0
+    inference_count: int = 0
 
 
 class TensorRTEmbeddingBackend:
@@ -74,6 +85,10 @@ class TensorRTEmbeddingBackend:
         device: torch.device,
         fallback_backend: FeatureExtractorBackend | None = None,
         fallback_on_error: bool = True,
+        reuse_io_buffers: bool = False,
+        skip_shape_if_unchanged: bool = False,
+        bind_addresses_once: bool = False,
+        avoid_redundant_input_ops: bool = False,
     ):
         self.engine_paths = {
             self._normalize_scale_key(key): Path(value)
@@ -83,7 +98,12 @@ class TensorRTEmbeddingBackend:
         self.device = device
         self.fallback_backend = fallback_backend
         self.fallback_on_error = bool(fallback_on_error)
+        self.reuse_io_buffers = bool(reuse_io_buffers)
+        self.skip_shape_if_unchanged = bool(skip_shape_if_unchanged)
+        self.bind_addresses_once = bool(bind_addresses_once)
+        self.avoid_redundant_input_ops = bool(avoid_redundant_input_ops)
         self._sessions: dict[str, _TensorRTSession] = {}
+        self._shared_output_storage: dict[torch.dtype, torch.Tensor] = {}
         self._keepalive: tuple[torch.Tensor, torch.Tensor] | None = None
         self.last_error: str | None = None
         self.backend_name = "tensorrt"
@@ -187,23 +207,98 @@ class TensorRTEmbeddingBackend:
 
     def _infer_trt(self, x: torch.Tensor, scale_name: str) -> torch.Tensor:
         session = self._load_session(scale_name)
-        x_trt = x.to(device=self.device, dtype=session.input_dtype).contiguous()
+        if (
+            self.avoid_redundant_input_ops
+            and x.device == self.device
+            and x.dtype == session.input_dtype
+            and x.is_contiguous()
+        ):
+            x_trt = x
+        else:
+            x_trt = x.to(device=self.device, dtype=session.input_dtype).contiguous()
         shape = tuple(int(v) for v in x_trt.shape)
-        if not session.context.set_input_shape(session.input_name, shape):
-            raise RuntimeError(f"TensorRT rejected input shape for {scale_name}: {shape}")
-        output_shape = tuple(int(v) for v in session.context.get_tensor_shape(session.output_name))
-        if not output_shape or any(dim < 0 for dim in output_shape):
-            raise RuntimeError(f"TensorRT unresolved output shape for {scale_name}: {output_shape}")
-        output = torch.empty(output_shape, device=self.device, dtype=session.output_dtype)
-        session.context.set_tensor_address(session.input_name, int(x_trt.data_ptr()))
-        session.context.set_tensor_address(session.output_name, int(output.data_ptr()))
+        shape_unchanged = self.skip_shape_if_unchanged and session.current_input_shape == shape
+        if not shape_unchanged:
+            if not session.context.set_input_shape(session.input_name, shape):
+                raise RuntimeError(f"TensorRT rejected input shape for {scale_name}: {shape}")
+            session.set_shape_count += 1
+            output_shape = tuple(int(v) for v in session.context.get_tensor_shape(session.output_name))
+            session.get_shape_count += 1
+            if not output_shape or any(dim < 0 for dim in output_shape):
+                raise RuntimeError(f"TensorRT unresolved output shape for {scale_name}: {output_shape}")
+            session.current_input_shape = shape
+            session.current_output_shape = output_shape
+        else:
+            output_shape = session.current_output_shape
+            if output_shape is None:
+                raise RuntimeError(f"TensorRT output shape cache missing for {scale_name}: {shape}")
+
+        output = session.output_buffers.get(output_shape) if self.reuse_io_buffers else None
+        if output is None:
+            if self.reuse_io_buffers:
+                required_elements = 1
+                for dimension in output_shape:
+                    required_elements *= dimension
+                storage = self._shared_output_storage.get(session.output_dtype)
+                if storage is None or storage.numel() < required_elements:
+                    storage = torch.empty(required_elements, device=self.device, dtype=session.output_dtype)
+                    self._shared_output_storage[session.output_dtype] = storage
+                    for loaded_session in self._sessions.values():
+                        loaded_session.output_buffers.clear()
+                output = storage[:required_elements].view(output_shape)
+            else:
+                output = torch.empty(output_shape, device=self.device, dtype=session.output_dtype)
+            session.output_allocation_count += 1
+            if self.reuse_io_buffers:
+                session.output_buffers[output_shape] = output
+
+        input_ptr = int(x_trt.data_ptr())
+        output_ptr = int(output.data_ptr())
+        if not self.bind_addresses_once or session.bound_input_ptr != input_ptr:
+            if session.context.set_tensor_address(session.input_name, input_ptr) is False:
+                raise RuntimeError(f"TensorRT rejected input address for {scale_name}")
+            session.bound_input_ptr = input_ptr
+            session.input_binding_count += 1
+        if not self.bind_addresses_once or session.bound_output_ptr != output_ptr:
+            if session.context.set_tensor_address(session.output_name, output_ptr) is False:
+                raise RuntimeError(f"TensorRT rejected output address for {scale_name}")
+            session.bound_output_ptr = output_ptr
+            session.output_binding_count += 1
         stream = torch.cuda.current_stream(self.device).cuda_stream
         ok = session.context.execute_async_v3(stream_handle=stream)
         if not ok:
             raise RuntimeError(f"TensorRT execute_async_v3 failed for {scale_name}")
         self._keepalive = (x_trt, output)
+        session.inference_count += 1
         self._actual_backends.add(self.backend_name)
         return output
+
+    def runtime_stats(self) -> dict[str, object]:
+        sessions: dict[str, object] = {}
+        for scale_name, session in self._sessions.items():
+            sessions[scale_name] = {
+                "inference_count": session.inference_count,
+                "set_shape_count": session.set_shape_count,
+                "get_shape_count": session.get_shape_count,
+                "input_binding_count": session.input_binding_count,
+                "output_binding_count": session.output_binding_count,
+                "output_allocation_count": session.output_allocation_count,
+                "output_buffer_count": len(session.output_buffers),
+                "current_input_shape": list(session.current_input_shape) if session.current_input_shape else None,
+                "current_output_shape": list(session.current_output_shape) if session.current_output_shape else None,
+                "bound_input_ptr": session.bound_input_ptr,
+                "bound_output_ptr": session.bound_output_ptr,
+            }
+        return {
+            "reuse_io_buffers": self.reuse_io_buffers,
+            "skip_shape_if_unchanged": self.skip_shape_if_unchanged,
+            "bind_addresses_once": self.bind_addresses_once,
+            "avoid_redundant_input_ops": self.avoid_redundant_input_ops,
+            "shared_output_storage_elements": {
+                str(dtype): storage.numel() for dtype, storage in self._shared_output_storage.items()
+            },
+            "sessions": sessions,
+        }
 
     def infer_embeddings(
         self,

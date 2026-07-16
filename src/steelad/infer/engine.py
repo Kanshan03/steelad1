@@ -265,9 +265,22 @@ def _gray_risk_crop(gray: np.ndarray, roi: ValidROI, cfg: dict) -> np.ndarray:
 
 
 class _TileTensorBatchBuffers:
-    def __init__(self, device: torch.device, pin_memory: bool):
+    def __init__(
+        self,
+        device: torch.device,
+        pin_memory: bool,
+        device_dtype: torch.dtype = torch.float32,
+        async_h2d: bool = True,
+        copy_stream: bool = False,
+    ):
         self.device = device
         self.pin_memory = bool(pin_memory and device.type == "cuda")
+        self.device_dtype = device_dtype
+        self.async_h2d = bool(async_h2d and self.pin_memory)
+        self.copy_stream_enabled = bool(copy_stream and device.type == "cuda")
+        if self.copy_stream_enabled and not self.async_h2d:
+            raise ValueError("runtime.copy_stream requires pinned runtime.async_h2d")
+        self.copy_stream = torch.cuda.Stream(device=device) if self.copy_stream_enabled else None
         self._records: dict[tuple[str, int, int], dict[str, object]] = {}
 
     def _record(
@@ -285,7 +298,7 @@ class _TileTensorBatchBuffers:
 
         shape = (max_batch, 3, tile_h, tile_w)
         cpu = torch.empty(shape, dtype=torch.float32, pin_memory=self.pin_memory)
-        device = torch.empty(shape, dtype=torch.float32, device=self.device)
+        device = torch.empty(shape, dtype=self.device_dtype, device=self.device)
         mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
         record = {
@@ -313,6 +326,9 @@ class _TileTensorBatchBuffers:
         cpu = record["cpu"]
         if not isinstance(cpu, torch.Tensor):
             raise TypeError("Invalid CPU tile tensor buffer")
+        ready_event = record.get("h2d_ready_event")
+        if ready_event is not None:
+            ready_event.synchronize()
         cpu_view = cpu[: len(grays)]
         np_view = cpu_view.numpy()
         for index, gray in enumerate(grays):
@@ -335,8 +351,30 @@ class _TileTensorBatchBuffers:
         if not isinstance(device, torch.Tensor):
             raise TypeError("Invalid device tile tensor buffer")
         device_view = device[: cpu_view.shape[0]]
-        device_view.copy_(cpu_view, non_blocking=self.pin_memory)
+        if self.copy_stream is not None:
+            consumed_event = record.get("input_consumed_event")
+            if consumed_event is not None:
+                self.copy_stream.wait_event(consumed_event)
+            ready_event = record.get("h2d_ready_event")
+            if ready_event is None:
+                ready_event = torch.cuda.Event()
+                record["h2d_ready_event"] = ready_event
+            with torch.cuda.stream(self.copy_stream):
+                device_view.copy_(cpu_view, non_blocking=True)
+                ready_event.record(self.copy_stream)
+            torch.cuda.current_stream(self.device).wait_event(ready_event)
+        else:
+            device_view.copy_(cpu_view, non_blocking=self.async_h2d)
         return device_view
+
+    def mark_consumed(self, record: dict[str, object]) -> None:
+        if self.copy_stream is None:
+            return
+        consumed_event = record.get("input_consumed_event")
+        if consumed_event is None:
+            consumed_event = torch.cuda.Event()
+            record["input_consumed_event"] = consumed_event
+        consumed_event.record(torch.cuda.current_stream(self.device))
 
 
 class PatchCoreInferEngine:
@@ -388,6 +426,9 @@ class PatchCoreInferEngine:
         self._tile_tensor_buffers = _TileTensorBatchBuffers(
             self.device,
             pin_memory=bool(cfg.hardware.pin_memory),
+            device_dtype=self._tile_device_dtype(runtime_cfg.get("tile_device_dtype", "float32")),
+            async_h2d=bool(runtime_cfg.get("async_h2d", True)),
+            copy_stream=bool(runtime_cfg.get("copy_stream", False)),
         )
         self.last_stage_timing_ms: dict[str, float] | None = None
         self.last_tile_stats: dict[str, object] = {}
@@ -395,6 +436,15 @@ class PatchCoreInferEngine:
     @staticmethod
     def _knn_backend_uses_memory_t(backend: str) -> bool:
         return str(backend).lower() in {"normalized_gemm", "fp16_gemm_stream_top1"}
+
+    @staticmethod
+    def _tile_device_dtype(value: object) -> torch.dtype:
+        name = str(value).strip().lower()
+        if name in {"float32", "fp32"}:
+            return torch.float32
+        if name in {"float16", "fp16", "half"}:
+            return torch.float16
+        raise ValueError(f"Unsupported runtime.tile_device_dtype: {value}")
 
     def _record_backend_actual(self, backend_key: str, backend_name: str) -> None:
         self._backend_actual.setdefault(backend_key, set()).add(str(backend_name).lower())
@@ -418,6 +468,14 @@ class PatchCoreInferEngine:
             return str(actual_backend())
         return self.feature_backend_requested
 
+    def _feature_backend_runtime_stats(self) -> dict[str, object]:
+        runtime_stats = getattr(self.feature_backend, "runtime_stats", None)
+        if callable(runtime_stats):
+            return dict(runtime_stats())
+        candidate_backend = getattr(self.feature_backend, "candidate_backend", None)
+        runtime_stats = getattr(candidate_backend, "runtime_stats", None)
+        return dict(runtime_stats()) if callable(runtime_stats) else {}
+
     def _all_fallback_events(self) -> list[dict[str, object]]:
         events = list(getattr(self.feature_backend, "fallback_events", []))
         events.extend(self._fallback_events)
@@ -436,6 +494,7 @@ class PatchCoreInferEngine:
         return {
             "feature_backend_requested": self.feature_backend_requested,
             "feature_backend_actual": self._feature_backend_actual(),
+            "feature_backend_runtime": self._feature_backend_runtime_stats(),
             "knn_backend_requested": self.knn_backend,
             "knn_backend_actual": self._actual_backend("knn", self.knn_backend),
             "map_rebuild_backend_requested": self.map_rebuild_backend,
@@ -469,6 +528,10 @@ class PatchCoreInferEngine:
             device=self.device,
             fallback_backend=pytorch_backend,
             fallback_on_error=bool(runtime_cfg.get("trt_fallback_on_error", True)),
+            reuse_io_buffers=bool(runtime_cfg.get("trt_reuse_io_buffers", False)),
+            skip_shape_if_unchanged=bool(runtime_cfg.get("trt_skip_shape_if_unchanged", False)),
+            bind_addresses_once=bool(runtime_cfg.get("trt_bind_addresses_once", False)),
+            avoid_redundant_input_ops=bool(runtime_cfg.get("trt_avoid_redundant_input_ops", False)),
         )
         if backend_name == "tensorrt":
             return trt_backend
@@ -674,6 +737,7 @@ class PatchCoreInferEngine:
                 scale_name=str(scale["name"]),
                 profiler=profiler,
             )
+            self._tile_tensor_buffers.mark_consumed(buffer_record)
             batch_size, patch_count, embedding_dim = embeddings.shape
             grid_hw = patch_grid_shape_from_image_hw((tile_wh[1], tile_wh[0]))
             if grid_hw[0] * grid_hw[1] != patch_count:
