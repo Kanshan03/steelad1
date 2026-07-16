@@ -12,6 +12,32 @@ from steelad.data.roi import ValidROI
 from steelad.utils.array_stats import linear_quantile
 
 
+class AuxiliaryGpuWorkspace:
+    """Engine-local reusable tensors for exact auxiliary-map operations."""
+
+    def __init__(self) -> None:
+        self._tensors: dict[str, torch.Tensor] = {}
+
+    def tensor(
+        self,
+        name: str,
+        shape: tuple[int, ...],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        tensor = self._tensors.get(name)
+        if (
+            tensor is None
+            or tuple(tensor.shape) != shape
+            or tensor.device != device
+            or tensor.dtype != dtype
+        ):
+            tensor = torch.empty(shape, device=device, dtype=dtype)
+            self._tensors[name] = tensor
+        return tensor
+
+
 def normalize_map_rebuild_backend(backend: str | None) -> str:
     return str(backend or "cpu_scipy").strip().lower()
 
@@ -23,7 +49,7 @@ def map_rebuild_backend_for_device(requested_backend: str | None, device_type: s
     return requested, None
 
 
-def _torch_gaussian_kernel1d(
+def _build_torch_gaussian_kernel1d(
     sigma: float,
     *,
     device: torch.device,
@@ -37,6 +63,44 @@ def _torch_gaussian_kernel1d(
     return kernel.to(dtype=dtype)
 
 
+@lru_cache(maxsize=32)
+def _cached_torch_gaussian_kernel1d(
+    sigma: float,
+    device: torch.device,
+    dtype: torch.dtype,
+    truncate: float,
+) -> torch.Tensor:
+    return _build_torch_gaussian_kernel1d(
+        sigma,
+        device=device,
+        dtype=dtype,
+        truncate=truncate,
+    )
+
+
+def _torch_gaussian_kernel1d(
+    sigma: float,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    truncate: float = 4.0,
+    cache_workspace: bool = False,
+) -> torch.Tensor:
+    if cache_workspace:
+        return _cached_torch_gaussian_kernel1d(
+            float(sigma),
+            torch.device(device),
+            dtype,
+            float(truncate),
+        )
+    return _build_torch_gaussian_kernel1d(
+        sigma,
+        device=device,
+        dtype=dtype,
+        truncate=truncate,
+    )
+
+
 def _symmetric_reflect_indices(length: int, pad_before: int, pad_after: int, device: torch.device) -> torch.Tensor:
     if length <= 0:
         raise ValueError("length must be positive")
@@ -48,16 +112,30 @@ def _symmetric_reflect_indices(length: int, pad_before: int, pad_after: int, dev
     return torch.where(indices >= length, period - indices - 1, indices)
 
 
+@lru_cache(maxsize=128)
+def _cached_symmetric_reflect_indices(
+    length: int,
+    pad_before: int,
+    pad_after: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return _symmetric_reflect_indices(length, pad_before, pad_after, device)
+
+
 def _pad_scipy_reflect_2d(
     x: torch.Tensor,
     pad: tuple[int, int, int, int],
+    *,
+    cache_workspace: bool = False,
 ) -> torch.Tensor:
     left, right, top, bottom = pad
     if left or right:
-        width_indices = _symmetric_reflect_indices(int(x.shape[-1]), left, right, x.device)
+        index_fn = _cached_symmetric_reflect_indices if cache_workspace else _symmetric_reflect_indices
+        width_indices = index_fn(int(x.shape[-1]), left, right, x.device)
         x = x.index_select(-1, width_indices)
     if top or bottom:
-        height_indices = _symmetric_reflect_indices(int(x.shape[-2]), top, bottom, x.device)
+        index_fn = _cached_symmetric_reflect_indices if cache_workspace else _symmetric_reflect_indices
+        height_indices = index_fn(int(x.shape[-2]), top, bottom, x.device)
         x = x.index_select(-2, height_indices)
     return x
 
@@ -73,16 +151,30 @@ def _reflect101_indices(length: int, pad_before: int, pad_after: int, device: to
     return torch.where(indices >= length, period - indices, indices)
 
 
+@lru_cache(maxsize=128)
+def _cached_reflect101_indices(
+    length: int,
+    pad_before: int,
+    pad_after: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return _reflect101_indices(length, pad_before, pad_after, device)
+
+
 def _pad_cv2_reflect101_2d(
     x: torch.Tensor,
     pad: tuple[int, int, int, int],
+    *,
+    cache_workspace: bool = False,
 ) -> torch.Tensor:
     left, right, top, bottom = pad
     if left or right:
-        width_indices = _reflect101_indices(int(x.shape[-1]), left, right, x.device)
+        index_fn = _cached_reflect101_indices if cache_workspace else _reflect101_indices
+        width_indices = index_fn(int(x.shape[-1]), left, right, x.device)
         x = x.index_select(-1, width_indices)
     if top or bottom:
-        height_indices = _reflect101_indices(int(x.shape[-2]), top, bottom, x.device)
+        index_fn = _cached_reflect101_indices if cache_workspace else _reflect101_indices
+        height_indices = index_fn(int(x.shape[-2]), top, bottom, x.device)
         x = x.index_select(-2, height_indices)
     return x
 
@@ -91,6 +183,8 @@ def gaussian_blur2d_torch(
     x: torch.Tensor,
     sigma: float,
     truncate: float = 4.0,
+    *,
+    cache_workspace: bool = False,
 ) -> torch.Tensor:
     if sigma <= 0:
         return x
@@ -101,14 +195,23 @@ def gaussian_blur2d_torch(
         device=x.device,
         dtype=x.dtype,
         truncate=truncate,
+        cache_workspace=cache_workspace,
     )
     radius = kernel_1d.numel() // 2
     channels = int(x.shape[1])
     horizontal = kernel_1d.view(1, 1, 1, -1).repeat(channels, 1, 1, 1)
     vertical = kernel_1d.view(1, 1, -1, 1).repeat(channels, 1, 1, 1)
-    out = _pad_scipy_reflect_2d(x, (radius, radius, 0, 0))
+    out = _pad_scipy_reflect_2d(
+        x,
+        (radius, radius, 0, 0),
+        cache_workspace=cache_workspace,
+    )
     out = F.conv2d(out, horizontal, groups=channels)
-    out = _pad_scipy_reflect_2d(out, (0, 0, radius, radius))
+    out = _pad_scipy_reflect_2d(
+        out,
+        (0, 0, radius, radius),
+        cache_workspace=cache_workspace,
+    )
     return F.conv2d(out, vertical, groups=channels)
 
 
@@ -116,6 +219,8 @@ def gaussian_blur2d_torch_reflect101(
     x: torch.Tensor,
     sigma: float,
     truncate: float = 4.0,
+    *,
+    cache_workspace: bool = False,
 ) -> torch.Tensor:
     if sigma <= 0:
         return x
@@ -126,14 +231,23 @@ def gaussian_blur2d_torch_reflect101(
         device=x.device,
         dtype=x.dtype,
         truncate=truncate,
+        cache_workspace=cache_workspace,
     )
     radius = kernel_1d.numel() // 2
     channels = int(x.shape[1])
     horizontal = kernel_1d.view(1, 1, 1, -1).repeat(channels, 1, 1, 1)
     vertical = kernel_1d.view(1, 1, -1, 1).repeat(channels, 1, 1, 1)
-    out = _pad_cv2_reflect101_2d(x, (radius, radius, 0, 0))
+    out = _pad_cv2_reflect101_2d(
+        x,
+        (radius, radius, 0, 0),
+        cache_workspace=cache_workspace,
+    )
     out = F.conv2d(out, horizontal, groups=channels)
-    out = _pad_cv2_reflect101_2d(out, (0, 0, radius, radius))
+    out = _pad_cv2_reflect101_2d(
+        out,
+        (0, 0, radius, radius),
+        cache_workspace=cache_workspace,
+    )
     return F.conv2d(out, vertical, groups=channels)
 
 
@@ -142,6 +256,8 @@ def patch_scores_to_anomaly_map_tensors(
     grid_hw: tuple[int, int],
     out_hw: tuple[int, int],
     gaussian_sigma: float = 4.0,
+    *,
+    cache_workspace: bool = False,
 ) -> torch.Tensor:
     gh, gw = grid_hw
     if patch_scores.ndim == 1:
@@ -151,7 +267,11 @@ def patch_scores_to_anomaly_map_tensors(
     scores = patch_scores.reshape(patch_scores.shape[0], 1, gh, gw).float()
     up = F.interpolate(scores, size=out_hw, mode="bilinear", align_corners=False)
     if gaussian_sigma > 0:
-        up = gaussian_blur2d_torch(up, sigma=float(gaussian_sigma))
+        up = gaussian_blur2d_torch(
+            up,
+            sigma=float(gaussian_sigma),
+            cache_workspace=cache_workspace,
+        )
     return up.squeeze(1).contiguous()
 
 
@@ -235,10 +355,35 @@ def _normalize_residual_torch(
     return torch.clamp((residual - lo) / torch.clamp(hi - lo, min=float(eps)), min=0.0)
 
 
-def _gray_roi_tensor(gray: np.ndarray, roi: ValidROI, device: torch.device | str | None) -> torch.Tensor:
+def gray_roi_tensor(gray: np.ndarray, roi: ValidROI, device: torch.device | str | None) -> torch.Tensor:
     target_device = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     crop = np.ascontiguousarray(gray[roi.y1 : roi.y2, roi.x1 : roi.x2], dtype=np.float32)
     return torch.from_numpy(crop).to(device=target_device, dtype=torch.float32).view(1, 1, crop.shape[0], crop.shape[1])
+
+
+def photometric_anomaly_crop_tensor(
+    gray_roi_gpu: torch.Tensor,
+    gaussian_sigma: float = 31.0,
+    dark_weight: float = 1.0,
+    bright_weight: float = 0.6,
+    low_quantile: float = 0.5,
+    high_quantile: float = 0.995,
+    eps: float = 1e-6,
+    *,
+    cache_workspace: bool = False,
+) -> torch.Tensor:
+    if gray_roi_gpu.ndim != 4 or tuple(gray_roi_gpu.shape[:2]) != (1, 1):
+        raise ValueError(f"Expected 1x1xHxW gray ROI tensor, got {tuple(gray_roi_gpu.shape)}")
+    background = gaussian_blur2d_torch_reflect101(
+        gray_roi_gpu,
+        sigma=float(gaussian_sigma),
+        cache_workspace=cache_workspace,
+    )
+    dark = torch.clamp(background - gray_roi_gpu, min=0.0) * float(dark_weight)
+    bright = torch.clamp(gray_roi_gpu - background, min=0.0) * float(bright_weight)
+    residual = torch.maximum(dark, bright)
+    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
+    return normalized[0, 0]
 
 
 def photometric_anomaly_crop(
@@ -285,19 +430,30 @@ def photometric_anomaly_crop_torch(
     high_quantile: float = 0.995,
     eps: float = 1e-6,
     device: torch.device | str | None = None,
-) -> np.ndarray:
+    *,
+    gray_roi_gpu: torch.Tensor | None = None,
+    return_tensor: bool = False,
+    cache_workspace: bool = False,
+) -> np.ndarray | torch.Tensor:
     """Torch/GPU implementation of photometric_anomaly_crop with cv2-style reflect101 blur."""
     crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2]
     if crop.size == 0:
         return crop.astype(np.float32)
 
-    x = _gray_roi_tensor(gray, roi, device)
-    background = gaussian_blur2d_torch_reflect101(x, sigma=float(gaussian_sigma))
-    dark = torch.clamp(background - x, min=0.0) * float(dark_weight)
-    bright = torch.clamp(x - background, min=0.0) * float(bright_weight)
-    residual = torch.maximum(dark, bright)
-    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
-    return normalized.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
+    x = gray_roi_gpu if gray_roi_gpu is not None else gray_roi_tensor(gray, roi, device)
+    normalized = photometric_anomaly_crop_tensor(
+        x,
+        gaussian_sigma=gaussian_sigma,
+        dark_weight=dark_weight,
+        bright_weight=bright_weight,
+        low_quantile=low_quantile,
+        high_quantile=high_quantile,
+        eps=eps,
+        cache_workspace=cache_workspace,
+    )
+    if return_tensor:
+        return normalized
+    return normalized.detach().cpu().numpy().astype(np.float32)
 
 
 def photometric_anomaly_map(
@@ -335,25 +491,107 @@ def _ellipse_offsets(kernel_px: int) -> tuple[tuple[int, int], ...]:
     return tuple((int(y), int(x)) for y, x in zip(ys.tolist(), xs.tolist(), strict=True))
 
 
-def _ellipse_morph2d_torch(x: torch.Tensor, kernel_px: int, op: str) -> torch.Tensor:
+def _ellipse_morph2d_torch(
+    x: torch.Tensor,
+    kernel_px: int,
+    op: str,
+    *,
+    workspace: AuxiliaryGpuWorkspace | None = None,
+    workspace_name: str = "morph",
+) -> torch.Tensor:
     radius = int(kernel_px) // 2
+    padded_shape = (*x.shape[:-2], int(x.shape[-2]) + 2 * radius, int(x.shape[-1]) + 2 * radius)
+    out_shape = tuple(x.shape)
     if op == "dilate":
-        padded = F.pad(x, (radius, radius, radius, radius), mode="constant", value=-float("inf"))
+        border_value = -float("inf")
         reducer = torch.maximum
     elif op == "erode":
-        padded = F.pad(x, (radius, radius, radius, radius), mode="constant", value=float("inf"))
+        border_value = float("inf")
         reducer = torch.minimum
     else:
         raise ValueError(f"Unsupported morphology op: {op}")
 
+    if workspace is None:
+        padded = F.pad(x, (radius, radius, radius, radius), mode="constant", value=border_value)
+        out = torch.empty_like(x)
+    else:
+        padded = workspace.tensor(
+            f"{workspace_name}_padded",
+            padded_shape,
+            device=x.device,
+            dtype=x.dtype,
+        )
+        padded.fill_(border_value)
+        padded[..., radius : radius + x.shape[-2], radius : radius + x.shape[-1]].copy_(x)
+        out = workspace.tensor(
+            f"{workspace_name}_out",
+            out_shape,
+            device=x.device,
+            dtype=x.dtype,
+        )
+
     h, w = int(x.shape[-2]), int(x.shape[-1])
-    out: torch.Tensor | None = None
+    first = True
     for y, x_offset in _ellipse_offsets(int(kernel_px)):
         view = padded[..., y : y + h, x_offset : x_offset + w]
-        out = view.clone() if out is None else reducer(out, view)
-    if out is None:
+        if first:
+            out.copy_(view)
+            first = False
+        else:
+            reducer(out, view, out=out)
+    if first:
         raise ValueError("ellipse kernel has no active pixels")
     return out
+
+
+def small_contrast_anomaly_crop_tensor(
+    gray_roi_gpu: torch.Tensor,
+    kernel_px: int = 17,
+    dark_weight: float = 0.8,
+    bright_weight: float = 1.0,
+    low_quantile: float = 0.5,
+    high_quantile: float = 0.995,
+    eps: float = 1e-6,
+    *,
+    workspace: AuxiliaryGpuWorkspace | None = None,
+) -> torch.Tensor:
+    if gray_roi_gpu.ndim != 4 or tuple(gray_roi_gpu.shape[:2]) != (1, 1):
+        raise ValueError(f"Expected 1x1xHxW gray ROI tensor, got {tuple(gray_roi_gpu.shape)}")
+    kernel_px = max(3, int(kernel_px))
+    kernel_px += 1 - kernel_px % 2
+    eroded = _ellipse_morph2d_torch(
+        gray_roi_gpu,
+        kernel_px,
+        "erode",
+        workspace=workspace,
+        workspace_name="small_eroded",
+    )
+    opened = _ellipse_morph2d_torch(
+        eroded,
+        kernel_px,
+        "dilate",
+        workspace=workspace,
+        workspace_name="small_opened",
+    )
+    dilated = _ellipse_morph2d_torch(
+        gray_roi_gpu,
+        kernel_px,
+        "dilate",
+        workspace=workspace,
+        workspace_name="small_dilated",
+    )
+    closed = _ellipse_morph2d_torch(
+        dilated,
+        kernel_px,
+        "erode",
+        workspace=workspace,
+        workspace_name="small_closed",
+    )
+    bright = torch.clamp(gray_roi_gpu - opened, min=0.0) * float(bright_weight)
+    dark = torch.clamp(closed - gray_roi_gpu, min=0.0) * float(dark_weight)
+    residual = torch.maximum(bright, dark)
+    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
+    return normalized[0, 0]
 
 
 def small_contrast_anomaly_crop(
@@ -396,24 +634,30 @@ def small_contrast_anomaly_crop_torch(
     high_quantile: float = 0.995,
     eps: float = 1e-6,
     device: torch.device | str | None = None,
-) -> np.ndarray:
+    *,
+    gray_roi_gpu: torch.Tensor | None = None,
+    return_tensor: bool = False,
+    workspace: AuxiliaryGpuWorkspace | None = None,
+) -> np.ndarray | torch.Tensor:
     """Torch/GPU top-hat/black-hat using the same elliptical kernel shape as cv2."""
     crop = gray[roi.y1 : roi.y2, roi.x1 : roi.x2]
     if crop.size == 0:
         return crop.astype(np.float32)
 
-    kernel_px = max(3, int(kernel_px))
-    kernel_px += 1 - kernel_px % 2
-    x = _gray_roi_tensor(gray, roi, device)
-    eroded = _ellipse_morph2d_torch(x, kernel_px, "erode")
-    opened = _ellipse_morph2d_torch(eroded, kernel_px, "dilate")
-    dilated = _ellipse_morph2d_torch(x, kernel_px, "dilate")
-    closed = _ellipse_morph2d_torch(dilated, kernel_px, "erode")
-    bright = torch.clamp(x - opened, min=0.0) * float(bright_weight)
-    dark = torch.clamp(closed - x, min=0.0) * float(dark_weight)
-    residual = torch.maximum(bright, dark)
-    normalized = _normalize_residual_torch(residual, low_quantile, high_quantile, eps)
-    return normalized.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
+    x = gray_roi_gpu if gray_roi_gpu is not None else gray_roi_tensor(gray, roi, device)
+    normalized = small_contrast_anomaly_crop_tensor(
+        x,
+        kernel_px=kernel_px,
+        dark_weight=dark_weight,
+        bright_weight=bright_weight,
+        low_quantile=low_quantile,
+        high_quantile=high_quantile,
+        eps=eps,
+        workspace=workspace,
+    )
+    if return_tensor:
+        return normalized
+    return normalized.detach().cpu().numpy().astype(np.float32)
 
 
 def small_contrast_anomaly_map(

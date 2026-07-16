@@ -196,17 +196,39 @@ def _dark_residual_crop_cv2(crop: np.ndarray, sigma: float) -> np.ndarray:
     return np.maximum(background - crop, 0.0).astype(np.float32)
 
 
-def _dark_residual_crop_torch(crop: np.ndarray, sigma: float, device_name: str = "cuda") -> np.ndarray:
+def _dark_residual_crop_torch(
+    crop: np.ndarray,
+    sigma: float,
+    device_name: str = "cuda",
+    *,
+    gray_roi_gpu: torch.Tensor | None = None,
+    cache_workspace: bool = False,
+) -> np.ndarray:
     if not torch.cuda.is_available() and str(device_name).startswith("cuda"):
         raise RuntimeError("CUDA is not available for torch dark_blob backend")
-    device = torch.device(device_name if torch.cuda.is_available() else "cpu")
-    x = torch.from_numpy(np.ascontiguousarray(crop, dtype=np.float32)).to(device=device).view(
-        1,
-        1,
-        crop.shape[0],
-        crop.shape[1],
+    if gray_roi_gpu is None:
+        device = torch.device(device_name if torch.cuda.is_available() else "cpu")
+        x = torch.from_numpy(np.ascontiguousarray(crop, dtype=np.float32)).to(device=device).view(
+            1,
+            1,
+            crop.shape[0],
+            crop.shape[1],
+        )
+    else:
+        x = gray_roi_gpu
+        if tuple(x.shape) != (1, 1, crop.shape[0], crop.shape[1]):
+            raise ValueError(
+                f"Shared gray ROI shape mismatch: tensor={tuple(x.shape)}, crop={tuple(crop.shape)}"
+            )
+    background = (
+        gaussian_blur2d_torch_reflect101(
+            x,
+            sigma=float(sigma),
+            cache_workspace=cache_workspace,
+        )
+        if sigma > 0
+        else x
     )
-    background = gaussian_blur2d_torch_reflect101(x, sigma=float(sigma)) if sigma > 0 else x
     residual = torch.clamp(background - x, min=0.0)
     return residual.squeeze(0).squeeze(0).detach().cpu().numpy().astype(np.float32)
 
@@ -234,12 +256,27 @@ def _dark_residual_crop(
     dcfg: dict,
     sigma: float,
     fallback_events: list[dict[str, object]] | None = None,
+    *,
+    gray_roi_gpu: torch.Tensor | None = None,
+    cache_workspace: bool = False,
 ) -> np.ndarray:
     backend = str(dcfg.get("backend", "cv2")).lower()
     if backend not in {"torch", "torch_gpu", "gpu"}:
         return _dark_residual_crop_cv2(crop, sigma)
     try:
-        return _dark_residual_crop_torch(crop, sigma, str(dcfg.get("torch_device", "cuda")))
+        if gray_roi_gpu is None and not cache_workspace:
+            return _dark_residual_crop_torch(
+                crop,
+                sigma,
+                str(dcfg.get("torch_device", "cuda")),
+            )
+        return _dark_residual_crop_torch(
+            crop,
+            sigma,
+            str(dcfg.get("torch_device", "cuda")),
+            gray_roi_gpu=gray_roi_gpu,
+            cache_workspace=cache_workspace,
+        )
     except Exception as exc:
         if not bool(dcfg.get("backend_fallback_on_error", True)):
             raise
@@ -335,6 +372,9 @@ def dark_blob_supplement_proposals(
     roi: ValidROI,
     cfg: dict,
     fallback_events: list[dict[str, object]] | None = None,
+    *,
+    gray_roi_gpu: torch.Tensor | None = None,
+    cache_workspace: bool = False,
 ) -> list[Proposal]:
     dcfg = cfg.get("dark_blob", {})
     if not dcfg.get("enabled", False):
@@ -349,7 +389,14 @@ def dark_blob_supplement_proposals(
         return []
 
     sigma = float(dcfg.get("background_sigma", 31.0))
-    dark_residual = _dark_residual_crop(crop, dcfg, sigma, fallback_events=fallback_events)
+    dark_residual = _dark_residual_crop(
+        crop,
+        dcfg,
+        sigma,
+        fallback_events=fallback_events,
+        gray_roi_gpu=gray_roi_gpu,
+        cache_workspace=cache_workspace,
+    )
 
     contrast_quantile = float(dcfg.get("contrast_quantile", 0.99))
     min_contrast = float(dcfg.get("min_contrast", 18.0))

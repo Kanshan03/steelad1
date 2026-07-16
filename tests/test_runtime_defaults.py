@@ -45,6 +45,19 @@ def test_fast_candidate_profile_enables_explicit_fast_path():
     assert cfg.classifier_bridge["batch_size"] == 128
 
 
+def test_p6c_profile_enables_only_exact_shared_auxiliary_path():
+    cfg = load_config("configs/default.yaml", "configs/profiles/p6c_5070_candidate.yaml")
+
+    assert cfg.runtime["shared_gray_roi_tensor"] is True
+    assert cfg.runtime["aux_keep_on_gpu"] is True
+    assert cfg.runtime["aux_workspace_reuse"] is True
+    assert cfg.runtime["morph_backend"] == "torch_reference"
+    assert cfg.runtime["feature_backend"] == "tensorrt"
+    assert cfg.tiling["strategy"] == "full_dual_scale"
+    assert cfg.patchcore["knn"]["backend"] == "fp16_gemm_stream_top1"
+    assert cfg.patchcore["anomaly_map"]["rebuild_backend"] == "gpu_fused"
+
+
 def test_fast_review_profile_keeps_fast_path_and_review_outputs():
     cfg = load_config("configs/default.yaml", "configs/profiles/fast_5070_review.yaml")
 

@@ -27,14 +27,18 @@ from steelad.models.embedding_backend import (
 )
 from steelad.models.feature_pool import patch_grid_shape_from_image_hw
 from steelad.patchcore.anomaly_map import (
+    AuxiliaryGpuWorkspace,
+    gray_roi_tensor,
     map_rebuild_backend_for_device,
     patch_scores_to_anomaly_map_tensors,
     patch_scores_to_anomaly_maps,
     photometric_anomaly_crop,
+    photometric_anomaly_crop_tensor,
     photometric_anomaly_crop_torch,
     robust_normalize_map,
     robust_normalize_map_torch,
     small_contrast_anomaly_crop,
+    small_contrast_anomaly_crop_tensor,
     small_contrast_anomaly_crop_torch,
 )
 from steelad.patchcore.knn import knn_l2_scores
@@ -134,6 +138,27 @@ def _fuse_auxiliary_crop(
         return fused
     if fuse_mode == "add":
         target += auxiliary_crop
+        return fused
+    raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
+
+
+def _fuse_auxiliary_crop_tensor(
+    fused: torch.Tensor,
+    auxiliary_crop: torch.Tensor,
+    roi: ValidROI,
+    cfg: dict,
+    label: str,
+) -> torch.Tensor:
+    if auxiliary_crop.numel() == 0:
+        return fused
+    target = fused[roi.y1 : roi.y2, roi.x1 : roi.x2]
+    weighted = auxiliary_crop * float(cfg.get("fuse_weight", 1.0))
+    fuse_mode = cfg.get("fuse", "max")
+    if fuse_mode == "max":
+        torch.maximum(target, weighted, out=target)
+        return fused
+    if fuse_mode == "add":
+        target.add_(weighted)
         return fused
     raise ValueError(f"Unsupported {label} anomaly fuse mode: {fuse_mode}")
 
@@ -383,6 +408,14 @@ class PatchCoreInferEngine:
         self.aux_map_backend = str(cfg.runtime.get("aux_map_backend", "cv2")).lower()
         self.aux_map_fallback_on_error = bool(cfg.runtime.get("aux_map_fallback_on_error", True))
         self.aux_map_fallback_count = 0
+        self.shared_gray_roi_tensor = bool(cfg.runtime.get("shared_gray_roi_tensor", False))
+        self.aux_keep_on_gpu = bool(cfg.runtime.get("aux_keep_on_gpu", False))
+        self.aux_workspace_reuse = bool(cfg.runtime.get("aux_workspace_reuse", False))
+        self.morph_backend = str(cfg.runtime.get("morph_backend", "torch_reference")).lower()
+        if self.morph_backend != "torch_reference":
+            raise ValueError(f"Unsupported exact morphology backend: {self.morph_backend}")
+        self._aux_gpu_workspace = AuxiliaryGpuWorkspace() if self.aux_workspace_reuse else None
+        self._current_gray_roi_gpu: torch.Tensor | None = None
         self.dark_blob_backend = str(cfg.postprocess.get("dark_blob", {}).get("backend", "cv2")).lower()
         self.dark_blob_fallback_count = 0
         self._tile_tensor_buffers = _TileTensorBatchBuffers(
@@ -444,6 +477,11 @@ class PatchCoreInferEngine:
             "aux_map_backend_actual": self._actual_backend("aux_map", self.aux_map_backend),
             "dark_blob_backend_requested": self.dark_blob_backend,
             "dark_blob_backend_actual": self._actual_backend("dark_blob", self.dark_blob_backend),
+            "shared_gray_roi_tensor": bool(getattr(self, "shared_gray_roi_tensor", False)),
+            "aux_keep_on_gpu": bool(getattr(self, "aux_keep_on_gpu", False)),
+            "aux_workspace_reuse": bool(getattr(self, "aux_workspace_reuse", False)),
+            "morph_backend_requested": str(getattr(self, "morph_backend", "torch_reference")),
+            "morph_backend_actual": "torch_reference",
             "fallback_count": fallback_count,
             "fallback_reasons": fallback_reasons,
             "fallback_events": events,
@@ -560,6 +598,7 @@ class PatchCoreInferEngine:
                     grid_hw=grid_hw,
                     out_hw=out_hw,
                     gaussian_sigma=gaussian_sigma,
+                    cache_workspace=self.aux_workspace_reuse,
                 )
                 self._record_backend_actual("map_rebuild", self.map_rebuild_backend)
                 return [maps[index] for index in range(maps.shape[0])]
@@ -707,8 +746,8 @@ class PatchCoreInferEngine:
         gray: np.ndarray,
         roi: ValidROI,
         profiler: StageProfiler,
-    ) -> dict[str, tuple[np.ndarray, dict]]:
-        crops: dict[str, tuple[np.ndarray, dict]] = {}
+    ) -> dict[str, tuple[np.ndarray | torch.Tensor, dict]]:
+        crops: dict[str, tuple[np.ndarray | torch.Tensor, dict]] = {}
         amap_cfg = self.cfg.patchcore.get("anomaly_map", {})
         photometric_cfg = amap_cfg.get("photometric", {})
         small_cfg = amap_cfg.get("small_contrast", {})
@@ -718,8 +757,20 @@ class PatchCoreInferEngine:
             with profiler.measure_gpu("aux_photometric"):
                 if use_torch_aux:
                     try:
-                        crops["photometric"] = (
-                            photometric_anomaly_crop_torch(
+                        if self.aux_keep_on_gpu:
+                            if self._current_gray_roi_gpu is None:
+                                raise RuntimeError("shared gray ROI tensor was not prepared")
+                            photometric_crop = photometric_anomaly_crop_tensor(
+                                self._current_gray_roi_gpu,
+                                gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
+                                dark_weight=float(photometric_cfg.get("dark_weight", 1.0)),
+                                bright_weight=float(photometric_cfg.get("bright_weight", 0.6)),
+                                low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
+                                high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
+                                cache_workspace=self.aux_workspace_reuse,
+                            )
+                        else:
+                            photometric_crop = photometric_anomaly_crop_torch(
                                 gray,
                                 roi,
                                 gaussian_sigma=float(photometric_cfg.get("gaussian_sigma", 31.0)),
@@ -728,9 +779,10 @@ class PatchCoreInferEngine:
                                 low_quantile=float(photometric_cfg.get("low_quantile", 0.5)),
                                 high_quantile=float(photometric_cfg.get("high_quantile", 0.995)),
                                 device=self.device,
-                            ),
-                            photometric_cfg,
-                        )
+                                gray_roi_gpu=self._current_gray_roi_gpu,
+                                cache_workspace=self.aux_workspace_reuse,
+                            )
+                        crops["photometric"] = (photometric_crop, photometric_cfg)
                         self._record_backend_actual("aux_map", self.aux_map_backend)
                     except Exception as exc:
                         if not self.aux_map_fallback_on_error:
@@ -759,8 +811,20 @@ class PatchCoreInferEngine:
             with profiler.measure_gpu("aux_small_contrast"):
                 if use_torch_aux:
                     try:
-                        crops["small_contrast"] = (
-                            small_contrast_anomaly_crop_torch(
+                        if self.aux_keep_on_gpu:
+                            if self._current_gray_roi_gpu is None:
+                                raise RuntimeError("shared gray ROI tensor was not prepared")
+                            small_crop = small_contrast_anomaly_crop_tensor(
+                                self._current_gray_roi_gpu,
+                                kernel_px=int(small_cfg.get("kernel_px", 17)),
+                                dark_weight=float(small_cfg.get("dark_weight", 0.8)),
+                                bright_weight=float(small_cfg.get("bright_weight", 1.0)),
+                                low_quantile=float(small_cfg.get("low_quantile", 0.5)),
+                                high_quantile=float(small_cfg.get("high_quantile", 0.995)),
+                                workspace=self._aux_gpu_workspace,
+                            )
+                        else:
+                            small_crop = small_contrast_anomaly_crop_torch(
                                 gray,
                                 roi,
                                 kernel_px=int(small_cfg.get("kernel_px", 17)),
@@ -769,9 +833,10 @@ class PatchCoreInferEngine:
                                 low_quantile=float(small_cfg.get("low_quantile", 0.5)),
                                 high_quantile=float(small_cfg.get("high_quantile", 0.995)),
                                 device=self.device,
-                            ),
-                            small_cfg,
-                        )
+                                gray_roi_gpu=self._current_gray_roi_gpu,
+                                workspace=self._aux_gpu_workspace,
+                            )
+                        crops["small_contrast"] = (small_crop, small_cfg)
                         self._record_backend_actual("aux_map", self.aux_map_backend)
                     except Exception as exc:
                         if not self.aux_map_fallback_on_error:
@@ -800,16 +865,34 @@ class PatchCoreInferEngine:
 
     def _apply_auxiliary_crops(
         self,
-        fused: np.ndarray,
+        fused: np.ndarray | torch.Tensor,
         roi: ValidROI,
-        crops: dict[str, tuple[np.ndarray, dict]],
-    ) -> np.ndarray:
+        crops: dict[str, tuple[np.ndarray | torch.Tensor, dict]],
+    ) -> np.ndarray | torch.Tensor:
         if "photometric" in crops:
             crop, cfg = crops["photometric"]
-            fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "photometric")
+            if isinstance(fused, torch.Tensor) and isinstance(crop, torch.Tensor):
+                fused = _fuse_auxiliary_crop_tensor(fused, crop, roi, cfg, "photometric")
+            else:
+                fused = _fuse_auxiliary_crop(
+                    _map_to_numpy(fused),
+                    _map_to_numpy(crop),
+                    roi,
+                    cfg,
+                    "photometric",
+                )
         if "small_contrast" in crops:
             crop, cfg = crops["small_contrast"]
-            fused = _fuse_auxiliary_crop(fused, crop, roi, cfg, "small_contrast")
+            if isinstance(fused, torch.Tensor) and isinstance(crop, torch.Tensor):
+                fused = _fuse_auxiliary_crop_tensor(fused, crop, roi, cfg, "small_contrast")
+            else:
+                fused = _fuse_auxiliary_crop(
+                    _map_to_numpy(fused),
+                    _map_to_numpy(crop),
+                    roi,
+                    cfg,
+                    "small_contrast",
+                )
         return fused
 
     def dark_blob_supplement_proposals(
@@ -824,6 +907,8 @@ class PatchCoreInferEngine:
             roi,
             postprocess_cfg,
             fallback_events=fallback_events,
+            gray_roi_gpu=self._current_gray_roi_gpu if self.shared_gray_roi_tensor else None,
+            cache_workspace=self.aux_workspace_reuse,
         )
         if fallback_events:
             self.dark_blob_fallback_count += len(fallback_events)
@@ -877,8 +962,16 @@ class PatchCoreInferEngine:
         scales_by_key = self._scale_by_key()
         scale_maps: list[np.ndarray | torch.Tensor] = []
         scale_stats: list[dict[str, object]] = []
-        aux_crops: dict[str, tuple[np.ndarray, dict]] | None = None
+        aux_crops: dict[str, tuple[np.ndarray | torch.Tensor, dict]] | None = None
         risk_intervals: list[tuple[int, int]] = []
+        self._current_gray_roi_gpu = None
+        torch_aux_requested = self.aux_map_backend in {"torch", "torch_gpu", "gpu"}
+        torch_dark_requested = self.dark_blob_backend in {"torch", "torch_gpu", "gpu"}
+        if self.shared_gray_roi_tensor and self.device.type == "cuda" and (
+            torch_aux_requested or torch_dark_requested
+        ):
+            with profiler.measure_gpu("aux_gray_h2d"):
+                self._current_gray_roi_gpu = gray_roi_tensor(gray, roi, self.device)
 
         if strategy in {"full_dual_scale", "only_512", "only_768", "gray_prefilter_dual"}:
             if strategy == "only_512":
@@ -932,9 +1025,21 @@ class PatchCoreInferEngine:
             if bool(refine_cfg.get("use_auxiliary", True)):
                 aux_crops = self._auxiliary_crops(gray, roi, profiler)
                 if "photometric" in aux_crops:
-                    risk_maps.append(_full_map_from_roi_crop((h, w), roi, aux_crops["photometric"][0]))
+                    risk_maps.append(
+                        _full_map_from_roi_crop(
+                            (h, w),
+                            roi,
+                            _map_to_numpy(aux_crops["photometric"][0]),
+                        )
+                    )
                 if "small_contrast" in aux_crops:
-                    risk_maps.append(_full_map_from_roi_crop((h, w), roi, aux_crops["small_contrast"][0]))
+                    risk_maps.append(
+                        _full_map_from_roi_crop(
+                            (h, w),
+                            roi,
+                            _map_to_numpy(aux_crops["small_contrast"][0]),
+                        )
+                    )
             risk_intervals = self._risk_intervals_from_maps(risk_maps, roi, w, refine_cfg)
             scale_map_768, stats_768 = self._infer_scale_map(
                 gray,
@@ -957,13 +1062,15 @@ class PatchCoreInferEngine:
             elif _maps_are_tensors(scale_maps):
                 tensor_maps = [amap.float() for amap in scale_maps if isinstance(amap, torch.Tensor)]
                 fused_tensor = torch.stack(tensor_maps, dim=0).amax(dim=0)
-                fused = _tensor_map_to_numpy(robust_normalize_map_torch(fused_tensor))
+                normalized_tensor = robust_normalize_map_torch(fused_tensor)
+                fused = normalized_tensor if self.aux_keep_on_gpu else _tensor_map_to_numpy(normalized_tensor)
             else:
                 fused = np.maximum.reduce([_map_to_numpy(amap) for amap in scale_maps])
                 fused = robust_normalize_map(fused)
         if aux_crops is None:
             aux_crops = self._auxiliary_crops(gray, roi, profiler)
-        fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
+        with profiler.measure_gpu("aux_fusion"):
+            fused = self._apply_auxiliary_crops(fused, roi, aux_crops)
         self.last_tile_stats = {
             "image_shape_hw": [int(h), int(w)],
             "strategy": strategy,
@@ -988,6 +1095,9 @@ class PatchCoreInferEngine:
         }
         fused[:, : roi.x1] = 0.0
         fused[:, roi.x2 :] = 0.0
+        if isinstance(fused, torch.Tensor):
+            with profiler.measure_gpu("aux_d2h"):
+                fused = _tensor_map_to_numpy(fused)
         timing = profiler.snapshot_ms() if profile_enabled else None
         self.last_stage_timing_ms = timing
         if return_timing:
@@ -1263,8 +1373,11 @@ def infer_one_image(
                 "knn_ms",
                 "map_interpolate_ms",
                 "map_merge_ms",
+                "aux_gray_h2d_ms",
                 "aux_photometric_ms",
                 "aux_small_contrast_ms",
+                "aux_fusion_ms",
+                "aux_d2h_ms",
             )
         )
         timing["candidate_commit_ms"] = timing["candidate_online_ms"]
