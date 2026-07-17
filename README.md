@@ -35,6 +35,18 @@ End-to-end smoke:
 powershell -ExecutionPolicy Bypass -File scripts/run_smoke.ps1
 ```
 
+P6-D candidate pipeline deployment entry:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/demo_pipeline_candidate.ps1 -ImageIds 1016 -NoTrtFallback
+powershell -ExecutionPolicy Bypass -File scripts/demo_pipeline_candidate.ps1 -ImageIds 1016,1040,1042,1090,1139,1188,1209 -NoTrtFallback -Classify
+```
+
+The wrapper defaults to `configs/profiles/p6d_5070_candidate_stream.yaml`. Online runs write
+proposal, summary, metadata, timing, and fallback JSON only; classification is optional and is
+excluded from candidate timing. See `docs/fast_profile_deployment_guide.md` for directory batches,
+benchmark accounting, fallback gates, and P6-C/P4-D rollback commands.
+
 This uses `configs/profiles/smoke.yaml` to avoid ImageNet weight downloads and limit training/build work to a few images. It verifies environment, data indexing, CutPaste training, APC training, PatchCore memory bank build, inference, manifest/crop generation, external classifier bridge output, review package generation, run manifest export, and tests.
 
 Full workflow entry points:
