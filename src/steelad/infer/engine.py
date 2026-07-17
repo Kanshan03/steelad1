@@ -946,6 +946,8 @@ class PatchCoreInferEngine:
         profile_timing: bool | None = None,
         profile_sync: bool = False,
         return_timing: bool = False,
+        *,
+        prepared_roi: ValidROI | None = None,
     ) -> tuple[np.ndarray, list[int]] | tuple[np.ndarray, list[int], dict[str, float]]:
         profile_enabled = self._profile_enabled(profile_timing)
         profiler = StageProfiler(
@@ -956,7 +958,7 @@ class PatchCoreInferEngine:
         )
         h, w = gray.shape
         with profiler.measure("roi"):
-            roi = detect_valid_roi(gray, **self.cfg.roi)
+            roi = prepared_roi or detect_valid_roi(gray, **self.cfg.roi)
 
         strategy = self._tile_strategy()
         scales_by_key = self._scale_by_key()
